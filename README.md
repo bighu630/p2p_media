@@ -4,31 +4,83 @@
 
 ## 架构概览
 
+### 系统拓扑图
+
+```mermaid
+flowchart TB
+    subgraph Ingest["媒体源与管理员推流"]
+        Admin["管理员后台<br/>上传 MP4/MKV 影片"]
+        OBS["OBS / FFmpeg<br/>RTMP · SRT · HTTP HLS PUT"]
+    end
+
+    subgraph CF["Cloudflare Edge (Serverless)"]
+        Pages["Cloudflare Pages<br/>Web 观影端 & 管理后台<br/>React + Vite + hls.js"]
+        subgraph Workers["Cloudflare Workers + Durable Objects"]
+            RoomDO["RoomDO (按放映厅隔离)<br/>WebRTC 信令 · Partial Mesh 邻居<br/>分片 HAVE 索引 · 聊天与弹幕"]
+            RegistryDO["RegistryDO (全局)<br/>后端节点心跳注册 · 频道聚合"]
+        end
+    end
+
+    subgraph Viewers["前端浏览器 P2P Swarm (WebRTC DataChannel)"]
+        V1["观众浏览器 A<br/>LRU 缓存 + P2P Seeder"]
+        V2["观众浏览器 B<br/>LRU 缓存 + P2P Seeder"]
+        V3["观众浏览器 C<br/>LRU 缓存 + P2P Seeder"]
+        V1 <-->|"WebRTC DataChannel<br/>.ts 分片直传"| V2
+        V2 <-->|"WebRTC DataChannel<br/>.ts 分片直传"| V3
+        V1 <-->|"WebRTC DataChannel<br/>.ts 分片直传"| V3
+    end
+
+    subgraph Backend["分布式 Go 媒体后端 P2P Mesh"]
+        Origin["Origin / Hybrid 节点<br/>FFmpeg VOD-to-Live / RTMP / SRT<br/>HLS 实时切片 & LRU 缓存"]
+        Edge1["Edge 节点 1<br/>Gossip 自动预取 / 按需回源"]
+        Edge2["Edge 节点 2<br/>传递式发现 / Singleflight 防击穿"]
+        Origin <==>|"后端 P2P Mesh<br/>Gossip 广播 & 分片拉取"| Edge1
+        Edge1 <==>|"后端 P2P Mesh<br/>Gossip 广播 & 分片拉取"| Edge2
+        Origin <==>|"后端 P2P Mesh"| Edge2
+    end
+
+    Admin -->|"流式上传 & 开播控制"| Origin
+    OBS -->|"RTMP / SRT / HTTP PUT"| Origin
+
+    Pages -.->|"加载前端应用"| V1
+    Pages -.->|"加载前端应用"| V2
+    Pages -.->|"管理 API 控制台"| Admin
+
+    V1 <-->|"WebSocket 信令 / 弹幕"| RoomDO
+    V2 <-->|"WebSocket 信令 / 弹幕"| RoomDO
+    V3 <-->|"WebSocket 信令 / 弹幕"| RoomDO
+
+    Origin -->|"定时心跳 & 频道上报"| RegistryDO
+    Edge1 -->|"定时心跳 & 频道上报"| RegistryDO
+    Edge2 -->|"定时心跳 & 频道上报"| RegistryDO
+
+    V1 -.->|"m3u8 & P2P 未命中回源"| Edge1
+    V2 -.->|"m3u8 & P2P 未命中回源"| Edge1
+    V3 -.->|"m3u8 & P2P 未命中回源"| Edge2
 ```
-                     ┌─────────────────────────────────────────┐
-                     │          Cloudflare Edge                │
-                     │  ┌───────────────┐   ┌───────────────┐  │
-                     │  │ CF Pages Web  │   │ CF Workers +  │  │
-                     │  │ - 观影大厅/弹幕│   │ Durable Obj   │  │
-                     │  │ - P2P 监控面板│   │ - RoomDO 信令  │  │
-                     │  │ - 管理员播控台│   │ - RegistryDO  │  │
-                     │  └───────┬───────┘   └───────┬───────┘  │
-                     └──────────┼───────────────────┼──────────┘
-                                │ WebSocket + HTTP  │ Heartbeat
-                    ┌───────────▼───────────────────▼───────────┐
-                    │   浏览器观众 WebRTC DataChannel P2P Mesh   │
-                    │  [观众 A] ◄── .ts 分片直传 ──► [观众 B]    │
-                    └───────────┬───────────────────┬───────────┘
-                                │ HTTP 边缘回源 (未命中 P2P 时)
-     ┌──────────────────────────▼───────────────────▼──────────────────────────┐
-     │                    分布式 Go 媒体后端 P2P Mesh                           │
-     │   ┌──────────────────────┐    Gossip + P2P    ┌──────────────────────┐  │
-     │   │ Origin / Hybrid 节点  │◄═════════════════►│ Edge / Relay 节点群   │  │
-     │   │ - 预上传影片实时直播  │  分片广播 & 按需拉取 │ - 传递式节点发现      │  │
-     │   │ - RTMP / SRT 推流接入│  LRU 缓存 & 单飞去重 │ - 自动预取 / 按需回源 │  │
-     │   │ - HTTP HLS PUT 推流  │                    │ - 向浏览器提供 HLS 边 │  │
-     │   └──────────────────────┘                    └──────────────────────┘  │
-     └─────────────────────────────────────────────────────────────────────────┘
+
+### 直播分片 P2P 分发时序
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Source as 推流端 / 预上传视频
+    participant Origin as Go Origin 节点
+    participant Edge as Go Edge 节点群
+    participant Room as CF Worker RoomDO
+    participant VA as 观众 A (浏览器)
+    participant VB as 观众 B (浏览器)
+
+    Source->>Origin: RTMP / SRT / VOD-to-Live 产出 seg_00010.ts
+    Origin->>Edge: Gossip 广播 SEGMENT_ANNOUNCE (含 m3u8)
+    Edge->>Origin: 后端 P2P 拉取 seg_00010.ts 并写入 LRU 缓存
+    VA->>Edge: HTTP GET /hls/cinema-1/index.m3u8 & seg_00010.ts
+    Edge-->>VA: 返回分片 (X-P2P-Fetched: true)
+    VA->>Room: 上报 HAVE(seg_00010.ts)
+    VA->>VB: DataChannel 直推 HAVE(seg_00010.ts)
+    VB->>VA: WebRTC DataChannel REQ(seg_00010.ts)
+    VA-->>VB: 16KB 分块二进制流传输 seg_00010.ts
+    Note over VB: 命中 P2P，零源站带宽消耗；<br/>若超时或未命中则自动回源 Edge 节点
 ```
 
 ## 目录结构
