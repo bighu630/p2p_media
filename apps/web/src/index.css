@@ -1,0 +1,16 @@
+@import "tailwindcss";
+
+@keyframes danmaku-scroll {
+  from {
+    transform: translateX(100%);
+  }
+  to {
+    transform: translateX(-120%);
+  }
+}
+
+.danmaku-item {
+  animation: danmaku-scroll 9s linear forwards;
+  white-space: nowrap;
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.9), 0 0 2px rgba(0, 0, 0, 0.8);
+}

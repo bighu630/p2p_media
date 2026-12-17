@@ -1,0 +1,64 @@
+package main
+
+import (
+	"context"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/p2p-media/node/internal/config"
+	"github.com/p2p-media/node/internal/ingest"
+	"github.com/p2p-media/node/internal/media"
+	"github.com/p2p-media/node/internal/p2p"
+	"github.com/p2p-media/node/internal/server"
+	"github.com/p2p-media/node/internal/signaling"
+)
+
+func main() {
+	cfg := config.Load()
+
+	store, err := media.NewStore(cfg.NodeID, cfg.DataDir, cfg.MaxCacheMB)
+	if err != nil {
+		log.Fatalf("failed to initialize media store: %v", err)
+	}
+
+	mesh := p2p.NewMesh(cfg, store)
+	ingMgr := ingest.NewManager(cfg, store, mesh)
+	reporter := signaling.NewReporter(cfg, store, mesh, ingMgr)
+	srv := server.New(cfg, store, mesh, ingMgr)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	mesh.Start(ctx)
+	reporter.Start(ctx)
+
+	httpServer := &http.Server{
+		Addr:              cfg.ListenAddr,
+		Handler:           srv.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	go func() {
+		log.Printf("[node:%s] role=%s region=%s listening on %s (public=%s p2p=%s ffmpeg=%v)",
+			cfg.NodeID, cfg.Role, cfg.Region, cfg.ListenAddr, cfg.PublicURL, cfg.P2PURL, ingMgr.FFmpegAvailable())
+		if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			log.Fatalf("http server error: %v", err)
+		}
+	}()
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	<-sigCh
+
+	log.Printf("[node:%s] shutting down gracefully...", cfg.NodeID)
+	cancel()
+	ingMgr.StopAll()
+
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer shutdownCancel()
+	_ = httpServer.Shutdown(shutdownCtx)
+}

@@ -1,0 +1,709 @@
+import { useEffect, useMemo, useState } from 'react';
+import {
+  Check,
+  Copy,
+  Film,
+  KeyRound,
+  Link2,
+  Play,
+  Plus,
+  Radio,
+  RefreshCw,
+  Server,
+  Square,
+  Trash2,
+  Upload,
+} from 'lucide-react';
+import { getEndpointConfig } from '../config';
+import { AdminClient, discoverCluster, formatBytes } from '../lib/api';
+import type { BackendNode, Channel, IngestJob, NodeStats, VideoAsset } from '../types';
+
+interface AdminPageProps {
+  onNavigate: (path: string) => void;
+}
+
+export function AdminPage({ onNavigate }: AdminPageProps) {
+  const [token, setToken] = useState(() => {
+    try {
+      return sessionStorage.getItem('meshcinema_admin_token') || 'dev-admin-token';
+    } catch {
+      return 'dev-admin-token';
+    }
+  });
+  const [targetNodeUrl, setTargetNodeUrl] = useState(() => getEndpointConfig().fallbackBackendUrl);
+  const [discoveredNodes, setDiscoveredNodes] = useState<BackendNode[]>([]);
+
+  const [channels, setChannels] = useState<Channel[]>([]);
+  const [assets, setAssets] = useState<VideoAsset[]>([]);
+  const [jobs, setJobs] = useState<IngestJob[]>([]);
+  const [clusterInfo, setClusterInfo] = useState<{
+    self: BackendNode['peers'][number];
+    ffmpegAvailable: boolean;
+    rtmpPort: number;
+    srtPort: number;
+    peers: BackendNode['peers'];
+    stats: NodeStats;
+  } | null>(null);
+
+  const [selectedChannelId, setSelectedChannelId] = useState('cinema-1');
+  const [newChName, setNewChName] = useState('');
+  const [newChDesc, setNewChDesc] = useState('');
+
+  const [uploadProgress, setUploadProgress] = useState<number | null>(null);
+  const [loopVod, setLoopVod] = useState(true);
+  const [transcodeVod, setTranscodeVod] = useState(false);
+  const [transcodeLive, setTranscodeLive] = useState(false);
+  const [peerUrlInput, setPeerUrlInput] = useState('');
+
+  const [notice, setNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
+  const client = useMemo(() => new AdminClient(targetNodeUrl, token), [targetNodeUrl, token]);
+
+  const flash = (type: 'ok' | 'err', text: string) => {
+    setNotice({ type, text });
+    setTimeout(() => setNotice((curr) => (curr?.text === text ? null : curr)), 5000);
+  };
+
+  const refreshAll = async () => {
+    setLoading(true);
+    try {
+      const cluster = await discoverCluster();
+      setDiscoveredNodes(cluster.nodes);
+    } catch {
+      // ignore
+    }
+
+    try {
+      const [cl, chRes, assetRes] = await Promise.all([
+        client.getCluster(),
+        client.listChannels(),
+        client.listAssets(),
+      ]);
+      setClusterInfo({
+        self: cl.self,
+        ffmpegAvailable: cl.ffmpegAvailable,
+        rtmpPort: cl.rtmpPort,
+        srtPort: cl.srtPort,
+        peers: cl.peers,
+        stats: cl.stats,
+      });
+      setJobs(cl.jobs || []);
+      setChannels(chRes.channels || []);
+      setAssets(assetRes.assets || []);
+      if (chRes.channels.length > 0 && !chRes.channels.some((c) => c.id === selectedChannelId)) {
+        setSelectedChannelId(chRes.channels[0].id);
+      }
+    } catch (err) {
+      flash('err', `连接管理节点失败: ${(err as Error).message}`);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void refreshAll();
+  }, [client]);
+
+  const saveToken = (val: string) => {
+    setToken(val);
+    try {
+      sessionStorage.setItem('meshcinema_admin_token', val);
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleCreateChannel = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newChName.trim()) return;
+    try {
+      const created = await client.createChannel({ name: newChName, description: newChDesc });
+      setNewChName('');
+      setNewChDesc('');
+      setSelectedChannelId(created.id);
+      flash('ok', `已创建放映厅「${created.name}」并同步至后端 P2P 集群`);
+      await refreshAll();
+    } catch (err) {
+      flash('err', (err as Error).message);
+    }
+  };
+
+  const handleUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setUploadProgress(0);
+    try {
+      const uploaded = await client.uploadAsset(file, setUploadProgress);
+      flash('ok', `影片「${uploaded.originalName}」上传完成 (${formatBytes(uploaded.size)})`);
+      await refreshAll();
+    } catch (err) {
+      flash('err', `上传失败: ${(err as Error).message}`);
+    } finally {
+      setUploadProgress(null);
+      e.target.value = '';
+    }
+  };
+
+  const handleStartVOD = async (assetId: string) => {
+    if (!selectedChannelId) return;
+    try {
+      await client.startVODLive(selectedChannelId, {
+        assetId,
+        loop: loopVod,
+        transcode: transcodeVod,
+      });
+      flash('ok', `频道 ${selectedChannelId} 已开始 VOD 实时直播并向 P2P 集群分发`);
+      await refreshAll();
+    } catch (err) {
+      flash('err', (err as Error).message);
+    }
+  };
+
+  const handleStartRTMP = async () => {
+    if (!selectedChannelId) return;
+    try {
+      await client.startRTMPListen(selectedChannelId, { transcode: transcodeLive });
+      flash('ok', `已开启 RTMP 推流监听（频道 ${selectedChannelId}），请用 OBS 开始推流`);
+      await refreshAll();
+    } catch (err) {
+      flash('err', (err as Error).message);
+    }
+  };
+
+  const handleStartSRT = async () => {
+    if (!selectedChannelId) return;
+    try {
+      await client.startSRTListen(selectedChannelId, { transcode: transcodeLive });
+      flash('ok', `已开启 SRT 推流监听（频道 ${selectedChannelId}）`);
+      await refreshAll();
+    } catch (err) {
+      flash('err', (err as Error).message);
+    }
+  };
+
+  const handleStopChannel = async (chId: string) => {
+    try {
+      await client.stopChannel(chId);
+      flash('ok', `已停止频道 ${chId} 的直播`);
+      await refreshAll();
+    } catch (err) {
+      flash('err', (err as Error).message);
+    }
+  };
+
+  const handleConnectPeer = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!peerUrlInput.trim()) return;
+    try {
+      await client.connectPeer(peerUrlInput.trim());
+      setPeerUrlInput('');
+      flash('ok', '后端 P2P 节点握手成功，已加入分布式网状集群');
+      await refreshAll();
+    } catch (err) {
+      flash('err', (err as Error).message);
+    }
+  };
+
+  const copyText = (key: string, text: string) => {
+    void navigator.clipboard.writeText(text);
+    setCopiedKey(key);
+    setTimeout(() => setCopiedKey(null), 1500);
+  };
+
+  const selectedChannel = channels.find((c) => c.id === selectedChannelId) || null;
+  const hostName = (() => {
+    try {
+      return new URL(targetNodeUrl).hostname;
+    } catch {
+      return 'localhost';
+    }
+  })();
+
+  const rtmpServer = `rtmp://${hostName}:${clusterInfo?.rtmpPort ?? 1935}/live`;
+  const srtPushUrl = `srt://${hostName}:${clusterInfo?.srtPort ?? 9000}?mode=caller&streamid=${selectedChannel?.streamKey || ''}`;
+  const ffmpegHttpPushCmd = `ffmpeg -re -i movie.mp4 -c:v libx264 -preset veryfast -g 48 -c:a aac -f hls -hls_time 2 -hls_list_size 8 -method PUT -headers "X-Stream-Key: ${selectedChannel?.streamKey || 'YOUR_KEY'}\\r\\n" -hls_segment_filename "${targetNodeUrl.replace(/\/+$/, '')}/api/v1/ingest/${selectedChannelId}/segment/seg_%06d.ts" "${targetNodeUrl.replace(/\/+$/, '')}/api/v1/ingest/${selectedChannelId}/playlist"`;
+
+  return (
+    <div className="mx-auto max-w-7xl px-4 py-6 space-y-6">
+      {/* Header + Auth Bar */}
+      <div className="rounded-2xl border border-zinc-800 bg-zinc-900/70 p-4 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h1 className="text-xl font-bold text-white">播控管理后台 · Origin & P2P Cluster</h1>
+            <p className="text-xs text-zinc-400">
+              提前上传影片定时/循环直播、开启 RTMP/SRT/HTTP 流式推流接入、管理分布式后端 P2P 节点网
+            </p>
+          </div>
+          <button
+            onClick={() => void refreshAll()}
+            className="flex items-center gap-1.5 rounded-xl bg-zinc-800 px-3.5 py-2 text-xs font-medium text-white hover:bg-zinc-700 cursor-pointer"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+            刷新节点数据
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+          <div>
+            <label className="mb-1 block text-xs text-zinc-400">目标管理后端节点 (Origin / Hybrid)</label>
+            <div className="flex gap-2">
+              <input
+                value={targetNodeUrl}
+                onChange={(e) => setTargetNodeUrl(e.target.value)}
+                className="flex-1 rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-white focus:border-indigo-500 focus:outline-none"
+                placeholder="http://localhost:8080"
+              />
+              {discoveredNodes.length > 0 && (
+                <select
+                  value={targetNodeUrl}
+                  onChange={(e) => setTargetNodeUrl(e.target.value)}
+                  className="rounded-xl border border-zinc-700 bg-zinc-950 px-2.5 py-2 text-xs text-zinc-200"
+                >
+                  {discoveredNodes.map((n) => (
+                    <option key={n.nodeId} value={n.publicUrl}>
+                      {n.nodeId} ({n.role})
+                    </option>
+                  ))}
+                </select>
+              )}
+            </div>
+          </div>
+
+          <div>
+            <label className="mb-1 block text-xs text-zinc-400">Admin Token (Bearer)</label>
+            <div className="relative">
+              <KeyRound className="pointer-events-none absolute left-3 top-2.5 h-3.5 w-3.5 text-zinc-500" />
+              <input
+                type="password"
+                value={token}
+                onChange={(e) => saveToken(e.target.value)}
+                className="w-full rounded-xl border border-zinc-700 bg-zinc-950 pl-9 pr-3 py-2 text-xs text-white focus:border-indigo-500 focus:outline-none"
+              />
+            </div>
+          </div>
+        </div>
+
+        {clusterInfo && !clusterInfo.ffmpegAvailable && (
+          <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200">
+            提示：当前后端节点未检测到本地 <code className="font-mono">ffmpeg</code>。你可以安装 FFmpeg（或使用仓库内自带 FFmpeg 的 Docker 镜像），
+            或者直接用下方「HTTP HLS PUT 推流命令」从任意带 FFmpeg 的机器向本节点推送流式分片！
+          </div>
+        )}
+
+        {notice && (
+          <div
+            className={`rounded-xl px-3.5 py-2.5 text-xs font-medium ${
+              notice.type === 'ok'
+                ? 'border border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
+                : 'border border-rose-500/30 bg-rose-500/10 text-rose-300'
+            }`}
+          >
+            {notice.text}
+          </div>
+        )}
+      </div>
+
+      {/* Main Two-Column Admin Grid */}
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
+        {/* Left: Channels + Live Protocol Ingest */}
+        <div className="space-y-6 lg:col-span-5">
+          {/* Channels */}
+          <section className="rounded-2xl border border-zinc-800 bg-zinc-900/70 p-4 space-y-4">
+            <h2 className="text-sm font-semibold text-white flex items-center gap-2">
+              <Radio className="h-4 w-4 text-indigo-400" />
+              放映厅频道管理
+            </h2>
+
+            <form onSubmit={handleCreateChannel} className="space-y-2">
+              <input
+                value={newChName}
+                onChange={(e) => setNewChName(e.target.value)}
+                placeholder="新放映厅名称（如：周末科幻夜）"
+                className="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-white focus:border-indigo-500 focus:outline-none"
+              />
+              <div className="flex gap-2">
+                <input
+                  value={newChDesc}
+                  onChange={(e) => setNewChDesc(e.target.value)}
+                  placeholder="频道简介（选填）"
+                  className="flex-1 rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-white focus:border-indigo-500 focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  className="flex items-center gap-1 rounded-xl bg-indigo-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-indigo-500 cursor-pointer"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  新建
+                </button>
+              </div>
+            </form>
+
+            <div className="space-y-2">
+              {channels.map((ch) => (
+                <div
+                  key={ch.id}
+                  onClick={() => setSelectedChannelId(ch.id)}
+                  className={`rounded-xl border p-3 transition-colors cursor-pointer ${
+                    ch.id === selectedChannelId
+                      ? 'border-indigo-500 bg-indigo-500/10'
+                      : 'border-zinc-800 bg-zinc-950/60 hover:border-zinc-700'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <div className="flex items-center gap-2">
+                        <span className="text-xs font-semibold text-white">{ch.name}</span>
+                        <span className="font-mono text-[11px] text-zinc-500">#{ch.id}</span>
+                      </div>
+                      <div className="mt-0.5 text-[11px] text-zinc-400">
+                        状态：{ch.live ? `直播中 (${ch.sourceType})` : '空闲'} · 源节点 {ch.originNodeId}
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
+                      <button
+                        onClick={() => onNavigate(`/watch/${ch.id}`)}
+                        className="rounded-lg bg-zinc-800 px-2 py-1 text-[11px] text-zinc-200 hover:bg-zinc-700 cursor-pointer"
+                      >
+                        观看
+                      </button>
+                      {ch.live && (
+                        <button
+                          onClick={() => void handleStopChannel(ch.id)}
+                          className="flex items-center gap-1 rounded-lg bg-rose-600/20 px-2 py-1 text-[11px] text-rose-300 hover:bg-rose-600/30 cursor-pointer"
+                        >
+                          <Square className="h-3 w-3 fill-current" />
+                          停播
+                        </button>
+                      )}
+                      {ch.id !== 'cinema-1' && (
+                        <button
+                          onClick={async () => {
+                            await client.deleteChannel(ch.id);
+                            await refreshAll();
+                          }}
+                          className="rounded-lg p-1 text-zinc-500 hover:bg-zinc-800 hover:text-rose-400 cursor-pointer"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </section>
+
+          {/* Live Stream Protocol Ingest (RTMP / SRT / HTTP PUT) */}
+          <section className="rounded-2xl border border-zinc-800 bg-zinc-900/70 p-4 space-y-4">
+            <div className="flex items-center justify-between">
+              <h2 className="text-sm font-semibold text-white">直播协议推流接入 (OBS / FFmpeg)</h2>
+              <span className="font-mono text-[11px] text-indigo-300">目标: #{selectedChannelId}</span>
+            </div>
+
+            <label className="flex items-center gap-2 text-xs text-zinc-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={transcodeLive}
+                onChange={(e) => setTranscodeLive(e.target.checked)}
+                className="accent-indigo-500"
+              />
+              服务端重新转码 (关闭则直出 copy，CPU 占用极低)
+            </label>
+
+            <div className="flex gap-2">
+              <button
+                onClick={() => void handleStartRTMP()}
+                className="flex-1 rounded-xl bg-emerald-600 px-3 py-2 text-xs font-semibold text-white hover:bg-emerald-500 cursor-pointer"
+              >
+                启动 RTMP 监听
+              </button>
+              <button
+                onClick={() => void handleStartSRT()}
+                className="flex-1 rounded-xl bg-sky-600 px-3 py-2 text-xs font-semibold text-white hover:bg-sky-500 cursor-pointer"
+              >
+                启动 SRT 监听
+              </button>
+            </div>
+
+            {selectedChannel && (
+              <div className="space-y-2.5 rounded-xl border border-zinc-800 bg-zinc-950/70 p-3 text-xs">
+                <div>
+                  <div className="mb-1 flex items-center justify-between text-[11px] text-zinc-400">
+                    <span>OBS RTMP 服务器地址</span>
+                    <button
+                      onClick={() => copyText('rtmp', rtmpServer)}
+                      className="text-indigo-400 hover:text-indigo-300 flex items-center gap-1 cursor-pointer"
+                    >
+                      {copiedKey === 'rtmp' ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+                      复制
+                    </button>
+                  </div>
+                  <code className="block truncate rounded bg-zinc-900 px-2 py-1.5 font-mono text-[11px] text-zinc-200">
+                    {rtmpServer}
+                  </code>
+                </div>
+
+                <div>
+                  <div className="mb-1 flex items-center justify-between text-[11px] text-zinc-400">
+                    <span>推流码 (Stream Key)</span>
+                    <button
+                      onClick={() => copyText('key', selectedChannel.streamKey || '')}
+                      className="text-indigo-400 hover:text-indigo-300 flex items-center gap-1 cursor-pointer"
+                    >
+                      {copiedKey === 'key' ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+                      复制
+                    </button>
+                  </div>
+                  <code className="block truncate rounded bg-zinc-900 px-2 py-1.5 font-mono text-[11px] text-amber-300">
+                    {selectedChannel.streamKey || '—'}
+                  </code>
+                </div>
+
+                <div>
+                  <div className="mb-1 flex items-center justify-between text-[11px] text-zinc-400">
+                    <span>SRT 推流地址</span>
+                    <button
+                      onClick={() => copyText('srt', srtPushUrl)}
+                      className="text-indigo-400 hover:text-indigo-300 flex items-center gap-1 cursor-pointer"
+                    >
+                      {copiedKey === 'srt' ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+                      复制
+                    </button>
+                  </div>
+                  <code className="block truncate rounded bg-zinc-900 px-2 py-1.5 font-mono text-[11px] text-zinc-300">
+                    {srtPushUrl}
+                  </code>
+                </div>
+
+                <div>
+                  <div className="mb-1 flex items-center justify-between text-[11px] text-zinc-400">
+                    <span>HTTP HLS PUT 直接推流命令（无需服务端安装 FFmpeg）</span>
+                    <button
+                      onClick={() => copyText('http', ffmpegHttpPushCmd)}
+                      className="text-indigo-400 hover:text-indigo-300 flex items-center gap-1 cursor-pointer"
+                    >
+                      {copiedKey === 'http' ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+                      复制命令
+                    </button>
+                  </div>
+                  <code className="block max-h-20 overflow-x-auto rounded bg-zinc-900 px-2 py-1.5 font-mono text-[10px] text-emerald-300">
+                    {ffmpegHttpPushCmd}
+                  </code>
+                </div>
+              </div>
+            )}
+          </section>
+        </div>
+
+        {/* Right: Video Library Upload & VOD-to-Live + Distributed Backend P2P Cluster */}
+        <div className="space-y-6 lg:col-span-7">
+          {/* Upload Video & VOD-to-Live */}
+          <section className="rounded-2xl border border-zinc-800 bg-zinc-900/70 p-4 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-sm font-semibold text-white flex items-center gap-2">
+                <Film className="h-4 w-4 text-indigo-400" />
+                预上传片库 · 实时转直播排播
+              </h2>
+              <label className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-indigo-500 cursor-pointer">
+                <Upload className="h-3.5 w-3.5" />
+                上传电影视频
+                <input
+                  type="file"
+                  accept="video/*,.mkv,.ts,.mp4,.webm,.mov"
+                  onChange={handleUpload}
+                  className="hidden"
+                />
+              </label>
+            </div>
+
+            {uploadProgress !== null && (
+              <div className="space-y-1">
+                <div className="flex justify-between text-xs text-zinc-400">
+                  <span>正在流式上传至后端节点...</span>
+                  <span>{uploadProgress}%</span>
+                </div>
+                <div className="h-2 w-full overflow-hidden rounded-full bg-zinc-800">
+                  <div
+                    className="h-full bg-indigo-500 transition-all"
+                    style={{ width: `${uploadProgress}%` }}
+                  />
+                </div>
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center gap-4 text-xs text-zinc-300">
+              <label className="flex items-center gap-1.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={loopVod}
+                  onChange={(e) => setLoopVod(e.target.checked)}
+                  className="accent-indigo-500"
+                />
+                循环轮播
+              </label>
+              <label className="flex items-center gap-1.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={transcodeVod}
+                  onChange={(e) => setTranscodeVod(e.target.checked)}
+                  className="accent-indigo-500"
+                />
+                强制转码 H.264/AAC（兼容 MKV/HEVC）
+              </label>
+            </div>
+
+            {assets.length === 0 ? (
+              <div className="rounded-xl border border-dashed border-zinc-800 p-6 text-center text-xs text-zinc-500">
+                暂无已上传影片，点击右上角「上传电影视频」即可存入当前源节点并随时以直播形式推送到 P2P 网络。
+              </div>
+            ) : (
+              <div className="divide-y divide-zinc-800/80 rounded-xl border border-zinc-800 bg-zinc-950/60">
+                {assets.map((a) => (
+                  <div key={a.id} className="flex flex-wrap items-center justify-between gap-3 p-3">
+                    <div className="min-w-0">
+                      <div className="truncate text-xs font-semibold text-white">{a.originalName}</div>
+                      <div className="text-[11px] text-zinc-500">
+                        {formatBytes(a.size)} · ID: {a.id} · 节点: {a.nodeId}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        onClick={() => void handleStartVOD(a.id)}
+                        className="flex items-center gap-1 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-500 cursor-pointer"
+                      >
+                        <Play className="h-3 w-3 fill-current" />
+                        在 #{selectedChannelId} 开播
+                      </button>
+                      <button
+                        onClick={async () => {
+                          await client.deleteAsset(a.id);
+                          await refreshAll();
+                        }}
+                        className="rounded-lg p-1.5 text-zinc-500 hover:bg-zinc-800 hover:text-rose-400 cursor-pointer"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+
+          {/* Distributed Backend P2P Mesh Topology */}
+          <section className="rounded-2xl border border-zinc-800 bg-zinc-900/70 p-4 space-y-4">
+            <div className="flex items-center justify-between">
+              <h2 className="text-sm font-semibold text-white flex items-center gap-2">
+                <Server className="h-4 w-4 text-emerald-400" />
+                分布式后端 P2P 节点网状态
+              </h2>
+              {clusterInfo && (
+                <span className="font-mono text-[11px] text-zinc-400">
+                  当前节点: {clusterInfo.self.nodeId} ({clusterInfo.self.role})
+                </span>
+              )}
+            </div>
+
+            {clusterInfo && (
+              <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4 text-xs">
+                <div className="rounded-xl border border-zinc-800 bg-zinc-950/70 p-3">
+                  <div className="text-zinc-400">源站产出</div>
+                  <div className="mt-1 font-semibold text-white">
+                    {formatBytes(clusterInfo.stats.originBytes)}
+                  </div>
+                </div>
+                <div className="rounded-xl border border-zinc-800 bg-zinc-950/70 p-3">
+                  <div className="text-zinc-400">后端 P2P 拉取</div>
+                  <div className="mt-1 font-semibold text-emerald-300">
+                    {formatBytes(clusterInfo.stats.p2pReceivedBytes)}
+                  </div>
+                </div>
+                <div className="rounded-xl border border-zinc-800 bg-zinc-950/70 p-3">
+                  <div className="text-zinc-400">后端 P2P 供源</div>
+                  <div className="mt-1 font-semibold text-indigo-300">
+                    {formatBytes(clusterInfo.stats.p2pSentBytes)}
+                  </div>
+                </div>
+                <div className="rounded-xl border border-zinc-800 bg-zinc-950/70 p-3">
+                  <div className="text-zinc-400">边缘缓存分片</div>
+                  <div className="mt-1 font-semibold text-white">
+                    {clusterInfo.stats.cachedSegments} 片
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* Manually connect a peer backend node */}
+            <form onSubmit={handleConnectPeer} className="flex gap-2">
+              <div className="relative flex-1">
+                <Link2 className="pointer-events-none absolute left-3 top-2.5 h-3.5 w-3.5 text-zinc-500" />
+                <input
+                  value={peerUrlInput}
+                  onChange={(e) => setPeerUrlInput(e.target.value)}
+                  placeholder="手动加入其他后端 P2P 节点 URL（如 http://localhost:8081）"
+                  className="w-full rounded-xl border border-zinc-700 bg-zinc-950 pl-9 pr-3 py-2 text-xs text-white focus:border-indigo-500 focus:outline-none"
+                />
+              </div>
+              <button
+                type="submit"
+                className="rounded-xl border border-zinc-700 bg-zinc-800 px-3.5 py-2 text-xs font-medium text-white hover:bg-zinc-700 cursor-pointer"
+              >
+                P2P 握手互联
+              </button>
+            </form>
+
+            {/* Peer Table */}
+            <div className="space-y-2">
+              <div className="text-xs font-medium text-zinc-400">
+                已互联的后端 P2P 邻居 ({clusterInfo?.peers.length ?? 0})
+              </div>
+              {!clusterInfo || clusterInfo.peers.length === 0 ? (
+                <div className="rounded-xl border border-zinc-800 bg-zinc-950/50 p-4 text-xs text-zinc-500">
+                  当前仅单节点运行。启动更多节点并设置 <code className="font-mono">BOOTSTRAP_PEERS</code> 或在上方输入地址，即可自动组成分布式 P2P 后端网络。
+                </div>
+              ) : (
+                <div className="divide-y divide-zinc-800 rounded-xl border border-zinc-800 bg-zinc-950/60 text-xs">
+                  {clusterInfo.peers.map((p) => (
+                    <div key={p.nodeId} className="flex items-center justify-between p-3">
+                      <div>
+                        <span className="font-mono font-semibold text-white">{p.nodeId}</span>
+                        <span className="ml-2 rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] uppercase text-indigo-300">
+                          {p.role}
+                        </span>
+                        <div className="text-[11px] text-zinc-500">{p.p2pUrl}</div>
+                      </div>
+                      <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[11px] text-emerald-300">
+                        {p.latencyMs} ms
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Active Ingest Jobs */}
+            {jobs.length > 0 && (
+              <div className="space-y-1.5 border-t border-zinc-800 pt-3">
+                <div className="text-xs font-medium text-zinc-400">运行中的推流 / 切片任务</div>
+                {jobs.map((j) => (
+                  <div
+                    key={j.channelId}
+                    className="flex items-center justify-between rounded-lg bg-zinc-950/80 px-3 py-2 text-xs"
+                  >
+                    <span className="text-zinc-200">
+                      #{j.channelId} · {j.sourceType.toUpperCase()} ({j.inputUrl || j.assetId})
+                    </span>
+                    <span className="text-emerald-400">{j.running ? 'RUNNING' : 'STOPPED'}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+        </div>
+      </div>
+    </div>
+  );
+}

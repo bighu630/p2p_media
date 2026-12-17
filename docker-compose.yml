@@ -1,0 +1,62 @@
+services:
+  origin-1:
+    build: ./services/node
+    environment:
+      NODE_ID: origin-1
+      NODE_ROLE: origin
+      REGION: ap-east
+      LISTEN_ADDR: ":8080"
+      PUBLIC_URL: "http://localhost:8080"
+      P2P_URL: "http://origin-1:8080"
+      SIGNALING_URL: "${SIGNALING_URL:-http://host.docker.internal:8787}"
+      ADMIN_TOKEN: "${ADMIN_TOKEN:-dev-admin-token}"
+      P2P_SHARED_SECRET: "${P2P_SHARED_SECRET:-dev-admin-token}"
+      PREFETCH_SEGMENTS: "false"
+      DATA_DIR: "/app/data"
+    ports:
+      - "8080:8080"
+      - "1935:1935"
+      - "9000:9000/udp"
+    volumes:
+      - ./data-origin-1:/app/data
+
+  edge-1:
+    build: ./services/node
+    depends_on:
+      - origin-1
+    environment:
+      NODE_ID: edge-1
+      NODE_ROLE: edge
+      REGION: us-west
+      LISTEN_ADDR: ":8080"
+      PUBLIC_URL: "http://localhost:8081"
+      P2P_URL: "http://edge-1:8080"
+      BOOTSTRAP_PEERS: "http://origin-1:8080"
+      SIGNALING_URL: "${SIGNALING_URL:-http://host.docker.internal:8787}"
+      ADMIN_TOKEN: "${ADMIN_TOKEN:-dev-admin-token}"
+      P2P_SHARED_SECRET: "${P2P_SHARED_SECRET:-dev-admin-token}"
+      PREFETCH_SEGMENTS: "true"
+      DATA_DIR: "/app/data"
+    ports:
+      - "8081:8080"
+
+  edge-2:
+    build: ./services/node
+    depends_on:
+      - edge-1
+    environment:
+      NODE_ID: edge-2
+      NODE_ROLE: edge
+      REGION: eu-central
+      LISTEN_ADDR: ":8080"
+      PUBLIC_URL: "http://localhost:8082"
+      P2P_URL: "http://edge-2:8080"
+      # Joins via edge-1 and discovers origin-1 transitively via P2P gossip!
+      BOOTSTRAP_PEERS: "http://edge-1:8080"
+      SIGNALING_URL: "${SIGNALING_URL:-http://host.docker.internal:8787}"
+      ADMIN_TOKEN: "${ADMIN_TOKEN:-dev-admin-token}"
+      P2P_SHARED_SECRET: "${P2P_SHARED_SECRET:-dev-admin-token}"
+      PREFETCH_SEGMENTS: "true"
+      DATA_DIR: "/app/data"
+    ports:
+      - "8082:8080"

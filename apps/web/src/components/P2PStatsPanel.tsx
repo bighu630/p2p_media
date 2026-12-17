@@ -1,0 +1,136 @@
+import { ArrowDownToLine, ArrowUpFromLine, Network, Server, Share2, Users } from 'lucide-react';
+import type { LocalP2PStats } from '../types';
+import { formatBytes } from '../lib/api';
+
+interface P2PStatsPanelProps {
+  stats: LocalP2PStats | null;
+}
+
+export function P2PStatsPanel({ stats }: P2PStatsPanelProps) {
+  if (!stats) {
+    return (
+      <div className="rounded-2xl border border-zinc-800 bg-zinc-900/60 p-4 text-xs text-zinc-500">
+        正在初始化浏览器 WebRTC P2P Mesh...
+      </div>
+    );
+  }
+
+  const totalDown = stats.p2pDownloadedBytes + stats.httpDownloadedBytes;
+  const p2pPct = totalDown > 0 ? Math.round((stats.p2pDownloadedBytes / totalDown) * 1000) / 10 : 0;
+  const openPeers = stats.connectedPeers.filter((p) => p.state === 'open');
+
+  return (
+    <div className="rounded-2xl border border-zinc-800 bg-zinc-900/70 p-4 space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <Network className="h-4 w-4 text-indigo-400" />
+          <h3 className="text-sm font-semibold text-white">浏览器 P2P 互传网络监控</h3>
+          <span
+            className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
+              stats.signalingConnected
+                ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                : 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
+            }`}
+          >
+            {stats.signalingConnected ? 'CF 信令已连接' : '信令重连中'}
+          </span>
+        </div>
+        <span className="font-mono text-[11px] text-zinc-400">PeerID: {stats.peerId}</span>
+      </div>
+
+      {/* P2P Offload Progress Bar */}
+      <div>
+        <div className="mb-1.5 flex items-center justify-between text-xs">
+          <span className="text-zinc-400">
+            本机 P2P 流量节省率 (WebRTC DataChannel vs 后端 HTTP)
+          </span>
+          <span className="font-semibold text-indigo-300">{p2pPct}% P2P</span>
+        </div>
+        <div className="h-2.5 w-full overflow-hidden rounded-full bg-zinc-800">
+          <div
+            className="h-full bg-gradient-to-r from-indigo-500 to-emerald-400 transition-all duration-500"
+            style={{ width: `${Math.min(100, p2pPct)}%` }}
+          />
+        </div>
+      </div>
+
+      {/* Metric Tiles */}
+      <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+        <div className="rounded-xl border border-zinc-800 bg-zinc-950/70 p-3">
+          <div className="flex items-center gap-1.5 text-[11px] text-zinc-400">
+            <Share2 className="h-3.5 w-3.5 text-emerald-400" />
+            P2P 下载
+          </div>
+          <div className="mt-1 text-base font-semibold text-white">
+            {formatBytes(stats.p2pDownloadedBytes)}
+          </div>
+          <div className="text-[11px] text-zinc-500">{stats.p2pSegments} 分片</div>
+        </div>
+
+        <div className="rounded-xl border border-zinc-800 bg-zinc-950/70 p-3">
+          <div className="flex items-center gap-1.5 text-[11px] text-zinc-400">
+            <ArrowDownToLine className="h-3.5 w-3.5 text-amber-400" />
+            后端 HTTP 回源
+          </div>
+          <div className="mt-1 text-base font-semibold text-white">
+            {formatBytes(stats.httpDownloadedBytes)}
+          </div>
+          <div className="text-[11px] text-zinc-500">{stats.httpSegments} 分片</div>
+        </div>
+
+        <div className="rounded-xl border border-zinc-800 bg-zinc-950/70 p-3">
+          <div className="flex items-center gap-1.5 text-[11px] text-zinc-400">
+            <ArrowUpFromLine className="h-3.5 w-3.5 text-indigo-400" />
+            分享给其他观众
+          </div>
+          <div className="mt-1 text-base font-semibold text-white">
+            {formatBytes(stats.p2pUploadedBytes)}
+          </div>
+          <div className="text-[11px] text-zinc-500">本地缓存 {stats.cachedSegments} 片</div>
+        </div>
+
+        <div className="rounded-xl border border-zinc-800 bg-zinc-950/70 p-3">
+          <div className="flex items-center gap-1.5 text-[11px] text-zinc-400">
+            <Users className="h-3.5 w-3.5 text-sky-400" />
+            房间 P2P 群体
+          </div>
+          <div className="mt-1 text-base font-semibold text-white">
+            {openPeers.length} / {stats.viewerCount} 人
+          </div>
+          <div className="text-[11px] text-zinc-500">
+            全房 P2P 占比 {stats.roomStats.p2pRatio}%
+          </div>
+        </div>
+      </div>
+
+      {/* Connected Peers Chips */}
+      <div className="flex flex-wrap items-center gap-2 border-t border-zinc-800/80 pt-3 text-xs">
+        <span className="flex items-center gap-1 text-zinc-400">
+          <Server className="h-3.5 w-3.5" />
+          已直连 WebRTC 邻居:
+        </span>
+        {stats.connectedPeers.length === 0 ? (
+          <span className="text-zinc-500">暂无其他观众直连（新打开一个标签页即可测试浏览器间 P2P 互传）</span>
+        ) : (
+          stats.connectedPeers.map((p) => (
+            <span
+              key={p.peerId}
+              className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] ${
+                p.state === 'open'
+                  ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
+                  : 'border-zinc-700 bg-zinc-800 text-zinc-400'
+              }`}
+            >
+              <span
+                className={`h-1.5 w-1.5 rounded-full ${
+                  p.state === 'open' ? 'bg-emerald-400' : 'bg-amber-400'
+                }`}
+              />
+              {p.nickname} ({p.peerId.slice(-4)}) · 传出 {p.chunksShared} 片
+            </span>
+          ))
+        )}
+      </div>
+    </div>
+  );
+}

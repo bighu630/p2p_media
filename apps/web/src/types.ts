@@ -1,0 +1,104 @@
+export type SourceType = 'idle' | 'vod_live' | 'rtmp' | 'srt' | 'http_push';
+
+export interface Channel {
+  id: string;
+  name: string;
+  description: string;
+  sourceType: SourceType;
+  live: boolean;
+  originNodeId: string;
+  currentAssetId?: string;
+  streamKey?: string;
+  startedAt?: number;
+  updatedAt: number;
+  latestSeq: number;
+  segmentDuration: number;
+}
+
+export interface NodeStats {
+  originBytes: number;
+  p2pReceivedBytes: number;
+  p2pSentBytes: number;
+  httpServedBytes: number;
+  cacheHits: number;
+  cacheMisses: number;
+  cachedSegments: number;
+  cacheUsedBytes: number;
+  cacheMaxBytes: number;
+}
+
+export interface BackendPeerInfo {
+  nodeId: string;
+  p2pUrl: string;
+  publicUrl: string;
+  role: string;
+  region: string;
+  lastSeen: number;
+  latencyMs: number;
+  channels?: string[];
+}
+
+export interface BackendNode {
+  nodeId: string;
+  role: string;
+  region: string;
+  publicUrl: string;
+  p2pUrl: string;
+  peerCount: number;
+  peers: BackendPeerInfo[];
+  ffmpegAvailable: boolean;
+  stats: NodeStats;
+  channels: Channel[];
+  lastHeartbeatAt?: number;
+}
+
+export interface VideoAsset {
+  id: string;
+  filename: string;
+  originalName: string;
+  size: number;
+  uploadedAt: number;
+  nodeId: string;
+}
+
+export interface IngestJob {
+  channelId: string;
+  sourceType: SourceType;
+  assetId?: string;
+  inputUrl?: string;
+  startedAt: number;
+  lastError?: string;
+  running: boolean;
+}
+
+export interface ChatMessage {
+  id: string;
+  peerId: string;
+  nickname: string;
+  text: string;
+  danmaku: boolean;
+  timestamp: number;
+}
+
+export interface RoomSwarmStats {
+  viewerCount: number;
+  totalP2PBytes: number;
+  totalHttpBytes: number;
+  totalUploadedBytes: number;
+  p2pRatio: number;
+}
+
+export interface LocalP2PStats {
+  peerId: string;
+  signalingConnected: boolean;
+  viewerCount: number;
+  connectedPeers: { peerId: string; nickname: string; state: string; chunksShared: number }[];
+  p2pDownloadedBytes: number;
+  httpDownloadedBytes: number;
+  p2pUploadedBytes: number;
+  p2pSegments: number;
+  httpSegments: number;
+  cachedSegments: number;
+  activeEdgeNode: string;
+  roomStats: RoomSwarmStats;
+}

@@ -1,0 +1,15 @@
+{
+  "name": "p2p-media",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "dev:signaling": "pnpm --filter @p2p-media/signaling dev",
+    "dev:web": "pnpm --filter @p2p-media/web dev",
+    "build:web": "pnpm --filter @p2p-media/web build",
+    "typecheck": "pnpm --filter @p2p-media/signaling typecheck && pnpm --filter @p2p-media/web typecheck",
+    "deploy:signaling": "pnpm --filter @p2p-media/signaling deploy",
+    "deploy:web": "pnpm --filter @p2p-media/web deploy:pages",
+    "test:node": "cd services/node && go test -v ./...",
+    "build:node": "cd services/node && go build -o bin/p2p-node ./cmd/node"
+  }
+}
