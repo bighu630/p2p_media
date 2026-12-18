@@ -141,7 +141,7 @@ func (s *Server) handleHLSDVRPlaylist(w http.ResponseWriter, r *http.Request) {
 	channelID := r.PathValue("channel")
 	// Edge nodes sync authoritative segment list from peers if they may be missing older segments
 	if s.cfg.Role == "edge" {
-		_, _ = s.mesh.FetchSegmentListP2P(r.Context(), channelID)
+		s.mesh.EnsureSegmentListSynced(r.Context(), channelID)
 	}
 	pl, ok := s.store.GetDVRPlaylist(channelID)
 	cacheStatus := "HIT"
@@ -165,7 +165,7 @@ func (s *Server) handleHLSDVRPlaylist(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleListChannelSegments(w http.ResponseWriter, r *http.Request) {
 	channelID := r.PathValue("channel")
 	if s.cfg.Role == "edge" {
-		_, _ = s.mesh.FetchSegmentListP2P(r.Context(), channelID)
+		s.mesh.EnsureSegmentListSynced(r.Context(), channelID)
 	}
 	list, ok := s.store.GetChannelSegments(channelID)
 	if !ok || list.TotalSegments == 0 {

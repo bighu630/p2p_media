@@ -36,9 +36,11 @@ function rewriteToEdge(originalUrl: string, edgeBaseUrl: string): string {
   }
 }
 
-// Multi-node pull tuning: segment fetches start on the primary node immediately and
-// hedge to the next node after this delay so a slow node never blocks playback.
-const HEDGE_DELAY_MS = 500;
+// Hedge only when the primary node is genuinely slow (>1.5s), avoiding duplicate
+// transfers and TCP/TLS resets on normal ~500KB-1MB movie segments.
+const HEDGE_DELAY_MS = 1500;
+const SEGMENT_TIMEOUT_MS = 12_000;
+const PLAYLIST_TIMEOUT_MS = 6_000;
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -67,7 +69,9 @@ export function createHlsP2PLoader(opts: P2PLoaderOptions) {
   return class HlsP2PLoader implements Loader<LoaderContext> {
     private inner: Loader<LoaderContext>;
     private aborted = false;
+    private settled = false;
     private abortController: AbortController | null = null;
+    private callbacks: LoaderCallbacks<LoaderContext> | null = null;
     private segmentCounter = 0;
     public context: LoaderContext | null = null;
     public stats: LoaderStats;
@@ -78,13 +82,29 @@ export function createHlsP2PLoader(opts: P2PLoaderOptions) {
     }
 
     destroy(): void {
-      this.abort();
+      this.abortInternal();
+      this.callbacks = null;
       this.inner.destroy();
     }
 
     abort(): void {
+      const wasSettled = this.settled;
+      const ctx = this.context;
+      const cbs = this.callbacks;
+      this.abortInternal();
+      // hls.js FragmentLoader wraps load() in a Promise that ONLY rejects on
+      // onAbort/onError/onTimeout — skipping onAbort deadlocks the stream controller!
+      if (!wasSettled && ctx && cbs?.onAbort) {
+        this.settled = true;
+        cbs.onAbort(this.stats, ctx, null);
+      }
+    }
+
+    private abortInternal(): void {
       this.aborted = true;
+      this.stats.aborted = true;
       this.abortController?.abort();
+      this.abortController = null;
       this.inner.abort();
     }
 
@@ -94,10 +114,12 @@ export function createHlsP2PLoader(opts: P2PLoaderOptions) {
       callbacks: LoaderCallbacks<LoaderContext>
     ): void {
       this.context = context;
+      this.callbacks = callbacks;
       this.aborted = false;
+      this.settled = false;
+      this.stats.aborted = false;
 
       if (!isMediaSegmentUrl(context.url)) {
-        // Playlists (.m3u8) are always fetched over HTTP from active edge node (with failover)
         void this.loadPlaylistWithFailover(context, config, callbacks);
         return;
       }
@@ -113,9 +135,15 @@ export function createHlsP2PLoader(opts: P2PLoaderOptions) {
       const candidates = this.orderedEdges();
       const ctrl = new AbortController();
       this.abortController = ctrl;
+      const timeoutId = window.setTimeout(() => ctrl.abort(), PLAYLIST_TIMEOUT_MS);
 
-      // Playlists are tiny: race every node at once and keep whichever answers first.
-      const attempts = candidates.map(async (edge) => {
+      const startTime = performance.now();
+      const isDVR = context.url.includes('dvr.m3u8');
+      const attempts = candidates.map(async (edge, i) => {
+        // For larger DVR playlists, delay secondary nodes briefly so fast primary answers
+        // without wasting bandwidth or tearing down sockets on every 2s refresh.
+        if (isDVR && i > 0) await delay(400 * i);
+        if (ctrl.signal.aborted) throw new Error('aborted');
         const url = rewriteToEdge(context.url, edge);
         const resp = await fetch(url, { cache: 'no-store', signal: ctrl.signal });
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
@@ -125,20 +153,24 @@ export function createHlsP2PLoader(opts: P2PLoaderOptions) {
 
       try {
         const winner = await firstSuccess(attempts);
+        clearTimeout(timeoutId);
         ctrl.abort();
-        if (this.aborted) return;
+        if (this.aborted || this.settled) return;
+        this.settled = true;
         opts.engine.setActiveEdgeNode(winner.edge);
-        const now = performance.now();
-        this.stats.loading = { start: now - 10, first: now - 5, end: now };
+        const endTime = Math.max(startTime + 1, performance.now());
+        this.stats.loading = { start: startTime, first: endTime, end: endTime };
         this.stats.loaded = winner.text.length;
         this.stats.total = winner.text.length;
         callbacks.onSuccess({ url: winner.url, data: winner.text }, this.stats, context, winner.resp);
         return;
       } catch {
-        // Every node failed — let hls.js manage retries with its default loader.
+        clearTimeout(timeoutId);
       }
 
-      if (this.aborted) return;
+      if (this.aborted || this.settled) return;
+      // Fallback to hls.js built-in loader so retry policies apply cleanly
+      this.settled = true;
       this.inner.load(context, config, callbacks);
     }
 
@@ -149,80 +181,88 @@ export function createHlsP2PLoader(opts: P2PLoaderOptions) {
       const startTime = performance.now();
       const filename = extractSegmentFilename(context.url);
 
-      // 0. Instant hit from local LRU segment cache (populated by prefetcher or prior loads)
+      // 0. Instant hit from local LRU segment cache (populated by prefetcher or prior loads).
+      // Deliver via microtask so FragmentLoader.load() finishes setting up before resetLoader().
       const cached = opts.engine.getCachedSegment(filename);
       if (cached && cached.byteLength > 0) {
-        const endTime = performance.now();
-        this.stats.loading = { start: startTime, first: endTime, end: endTime };
-        this.stats.loaded = cached.byteLength;
-        this.stats.total = cached.byteLength;
-        callbacks.onSuccess({ url: context.url, data: cached }, this.stats, context, null);
+        queueMicrotask(() => {
+          if (this.aborted || this.settled) return;
+          this.settled = true;
+          const endTime = Math.max(startTime + 1, performance.now());
+          this.stats.loading = { start: startTime, first: endTime, end: endTime };
+          this.stats.loaded = cached.byteLength;
+          this.stats.total = cached.byteLength;
+          callbacks.onSuccess({ url: context.url, data: cached }, this.stats, context, null);
+        });
         return;
       }
 
       const fragSn = (context as unknown as { frag?: { sn?: number } }).frag?.sn;
       const seq = typeof fragSn === 'number' && Number.isFinite(fragSn) ? fragSn : this.segmentCounter++;
 
-      const fetched = await opts.engine.dedupFetch(filename, async () => {
-        if (this.aborted) return null;
-
-        // 1. Try Browser-to-Browser WebRTC DataChannel P2P swarm first!
-        try {
-          const p2pData = await opts.engine.fetchSegmentFromPeers(filename, 2200);
-          if (this.aborted) return null;
-          if (p2pData && p2pData.byteLength > 0) {
-            opts.engine.recordP2PDownload(filename, p2pData);
-            return p2pData;
+      opts.engine.beginForegroundLoad();
+      let fetched: ArrayBuffer | null = null;
+      try {
+        fetched = await opts.engine.dedupFetch(filename, async () => {
+          // 1. Try Browser-to-Browser WebRTC DataChannel P2P swarm first!
+          try {
+            const p2pData = await opts.engine.fetchSegmentFromPeers(filename, 2000);
+            if (p2pData && p2pData.byteLength > 0) {
+              opts.engine.recordP2PDownload(filename, p2pData);
+              return p2pData;
+            }
+          } catch {
+            // Fall through to HTTP backend edge nodes
           }
-        } catch {
-          // Fall through to HTTP backend edge nodes
-        }
 
-        if (this.aborted) return null;
+          // 2. Pull from distributed backend nodes with a hard per-attempt timeout.
+          // Primary starts immediately (round-robin per segment); secondary hedges only
+          // if the primary takes >1.5s, preventing socket pool exhaustion on large segments.
+          const candidates = this.orderedEdges();
+          const count = candidates.length;
+          const offset = count > 1 ? Math.abs(seq) % count : 0;
+          const rotated = [...candidates.slice(offset), ...candidates.slice(0, offset)];
 
-        // 2. Pull from every distributed backend node at once: the primary (round-robin
-        // per segment so load spreads across nodes) starts immediately, other nodes are
-        // hedged in parallel and whichever response lands first wins.
-        const candidates = this.orderedEdges();
-        const count = candidates.length;
-        const offset = count > 1 ? Math.abs(seq) % count : 0;
-        const rotated = [...candidates.slice(offset), ...candidates.slice(0, offset)];
+          const ctrl = new AbortController();
+          this.abortController = ctrl;
+          const timeoutId = window.setTimeout(() => ctrl.abort(), SEGMENT_TIMEOUT_MS);
 
-        const ctrl = new AbortController();
-        this.abortController = ctrl;
+          const tryEdge = async (edge: string) => {
+            const targetUrl = rewriteToEdge(context.url, edge);
+            const resp = await fetch(targetUrl, { signal: ctrl.signal });
+            if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+            const buf = await resp.arrayBuffer();
+            if (!buf.byteLength) throw new Error('empty segment');
+            return { edge, targetUrl, resp, buf };
+          };
 
-        const tryEdge = async (edge: string) => {
-          const targetUrl = rewriteToEdge(context.url, edge);
-          const resp = await fetch(targetUrl, { signal: ctrl.signal });
-          if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-          const buf = await resp.arrayBuffer();
-          if (!buf.byteLength) throw new Error('empty segment');
-          return { edge, targetUrl, resp, buf };
-        };
+          const attempts = rotated.map(async (edge, i) => {
+            if (i > 0) await delay(HEDGE_DELAY_MS * i);
+            if (ctrl.signal.aborted) throw new Error('aborted');
+            return tryEdge(edge);
+          });
 
-        const attempts = rotated.map(async (edge, i) => {
-          if (i > 0) await delay(HEDGE_DELAY_MS * i);
-          if (this.aborted || ctrl.signal.aborted) throw new Error('aborted');
-          return tryEdge(edge);
+          try {
+            const winner = await firstSuccess(attempts);
+            clearTimeout(timeoutId);
+            ctrl.abort(); // cancel slower hedged requests
+            opts.engine.setActiveEdgeNode(winner.edge);
+            opts.engine.recordHttpDownload(filename, winner.buf);
+            return winner.buf;
+          } catch {
+            clearTimeout(timeoutId);
+            return null;
+          }
         });
+      } finally {
+        opts.engine.endForegroundLoad();
+      }
 
-        try {
-          const winner = await firstSuccess(attempts);
-          ctrl.abort(); // cancel slower hedged requests
-          if (this.aborted) return null;
-
-          opts.engine.setActiveEdgeNode(winner.edge);
-          opts.engine.recordHttpDownload(filename, winner.buf);
-          return winner.buf;
-        } catch {
-          return null;
-        }
-      });
-
-      if (this.aborted) return;
+      if (this.aborted || this.settled) return;
+      this.settled = true;
 
       if (fetched && fetched.byteLength > 0) {
-        const endTime = performance.now();
+        const endTime = Math.max(startTime + 1, performance.now());
         this.stats.loading = { start: startTime, first: endTime, end: endTime };
         this.stats.loaded = fetched.byteLength;
         this.stats.total = fetched.byteLength;
@@ -230,7 +270,7 @@ export function createHlsP2PLoader(opts: P2PLoaderOptions) {
         return;
       }
 
-      callbacks.onError({ code: 503, text: 'All distributed backend edge nodes failed' }, context, null, this.stats);
+      callbacks.onError({ code: 503, text: 'All distributed backend edge nodes failed or timed out' }, context, null, this.stats);
     }
 
     private orderedEdges(): string[] {

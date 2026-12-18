@@ -74,10 +74,11 @@ type Mesh struct {
 	store  *media.Store
 	client *http.Client
 
-	mu       sync.RWMutex
-	peers    map[string]*PeerInfo        // keyed by nodeId
-	holders  map[string]map[string]int64 // segKey -> nodeId -> lastAnnouncedMs
-	seenMsgs map[string]int64            // msgId -> seenAtMs
+	mu              sync.RWMutex
+	peers           map[string]*PeerInfo        // keyed by nodeId
+	holders         map[string]map[string]int64 // segKey -> nodeId -> lastAnnouncedMs
+	seenMsgs        map[string]int64            // msgId -> seenAtMs
+	segListSyncedAt map[string]int64            // channelID -> last full P2P sync ms
 
 	inflightMu sync.Mutex
 	inflight   map[string]*inflightCall
@@ -88,7 +89,7 @@ func NewMesh(cfg *config.Config, store *media.Store) *Mesh {
 		cfg:   cfg,
 		store: store,
 		client: &http.Client{
-			Timeout: 8 * time.Second,
+			Timeout: 20 * time.Second,
 			Transport: &http.Transport{
 				MaxIdleConns:        128,
 				MaxIdleConnsPerHost: 16,
@@ -97,8 +98,9 @@ func NewMesh(cfg *config.Config, store *media.Store) *Mesh {
 		},
 		peers:    make(map[string]*PeerInfo),
 		holders:  make(map[string]map[string]int64),
-		seenMsgs: make(map[string]int64),
-		inflight: make(map[string]*inflightCall),
+		seenMsgs:        make(map[string]int64),
+		segListSyncedAt: make(map[string]int64),
+		inflight:        make(map[string]*inflightCall),
 	}
 }
 
@@ -590,6 +592,25 @@ func (m *Mesh) FetchPlaylistP2P(ctx context.Context, channelID string) (string, 
 		}
 	}
 	return "", errors.New("playlist not found on peers")
+}
+
+// EnsureSegmentListSynced syncs the retained segment timeline from peers at most once
+// per cooldown window (30s) when the local store already has segments, avoiding repeated
+// WAN transfers and lock contention on every 2s HLS playlist refresh.
+func (m *Mesh) EnsureSegmentListSynced(ctx context.Context, channelID string) {
+	now := time.Now().UnixMilli()
+	m.mu.RLock()
+	last := m.segListSyncedAt[channelID]
+	m.mu.RUnlock()
+
+	if list, ok := m.store.GetChannelSegments(channelID); ok && list.TotalSegments > 0 && now-last < 30_000 {
+		return
+	}
+	if _, err := m.FetchSegmentListP2P(ctx, channelID); err == nil {
+		m.mu.Lock()
+		m.segListSyncedAt[channelID] = time.Now().UnixMilli()
+		m.mu.Unlock()
+	}
 }
 
 // FetchSegmentListP2P fetches the authoritative retained segment list from backend peers

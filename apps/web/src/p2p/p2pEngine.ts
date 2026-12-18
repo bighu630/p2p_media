@@ -53,6 +53,8 @@ export class P2PEngine {
   private peerHave = new Map<string, Set<string>>(); // segmentId -> Set<peerId>
   private pending = new Map<number, PendingTransfer>();
   private inflightFetches = new Map<string, Promise<ArrayBuffer | null>>();
+  private foregroundLoads = 0;
+  private foregroundIdleListeners = new Set<() => void>();
   private nextReqId = 1;
 
   private signalingConnected = false;
@@ -150,6 +152,34 @@ export class P2PEngine {
       payload.mediaTimeSec = Math.round(mediaTimeSec * 10) / 10;
     }
     this.ws.send(JSON.stringify(payload));
+  }
+
+  beginForegroundLoad(): void {
+    this.foregroundLoads += 1;
+  }
+
+  endForegroundLoad(): void {
+    this.foregroundLoads = Math.max(0, this.foregroundLoads - 1);
+    if (this.foregroundLoads === 0) {
+      for (const cb of this.foregroundIdleListeners) {
+        try {
+          cb();
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  isForegroundLoading(): boolean {
+    return this.foregroundLoads > 0;
+  }
+
+  onForegroundIdle(cb: () => void): () => void {
+    this.foregroundIdleListeners.add(cb);
+    return () => {
+      this.foregroundIdleListeners.delete(cb);
+    };
   }
 
   getCachedSegment(segmentId: string): ArrayBuffer | undefined {

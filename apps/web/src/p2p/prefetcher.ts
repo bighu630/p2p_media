@@ -2,29 +2,10 @@ import { fetchChannelSegments } from '../lib/api';
 import type { ChannelSegmentsResponse, PrefetchStatus, SegmentResource } from '../types';
 import type { P2PEngine } from './p2pEngine';
 
-const WINDOW_AHEAD = 40; // ~80s ahead at 2s segments
-const CONCURRENCY = 4;
-const HEDGE_DELAY_MS = 500;
-
-function delay(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-function firstSuccess<T>(tasks: Promise<T>[]): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    let pending = tasks.length;
-    if (pending === 0) {
-      reject(new Error('no candidates'));
-      return;
-    }
-    for (const task of tasks) {
-      task.then(resolve, () => {
-        pending -= 1;
-        if (pending === 0) reject(new Error('all candidates failed'));
-      });
-    }
-  });
-}
+const WINDOW_AHEAD = 36;
+const CONCURRENCY = 2;
+const FETCH_TIMEOUT_MS = 10_000;
+const FAILURE_COOLDOWN_MS = 6_000;
 
 export interface PrefetcherOptions {
   channelId: string;
@@ -36,24 +17,33 @@ export interface PrefetcherOptions {
 
 /**
  * Sliding-window concurrent segment prefetcher for "从头开始播放" (From-Start / DVR mode).
- * Pulls the server segment resource list first, then concurrently fetches segments ahead
- * of the current playback position using all connected WebRTC P2P peers first and
- * parallel hedged HTTP across all distributed backend nodes on P2P miss.
+ * - Pulls the server segment resource list first, then prefetches segments ahead of the
+ *   current playback position via WebRTC P2P peers first, falling back to single-node
+ *   round-robin HTTP (no aggressive hedging) with hard timeouts and failure backoff.
+ * - Automatically yields whenever hls.js is actively fetching an urgent playback segment
+ *   so background prefetching never starves the video player's connection pool.
  */
 export class SegmentPrefetcher {
   private segments: SegmentResource[] = [];
   private currentSeq = 0;
   private stopped = false;
   private refreshTimer: number | null = null;
+  private retryTimer: number | null = null;
+  private unsubIdle: (() => void) | null = null;
   private pumpScheduled = false;
   private activeWorkers = 0;
   private inProgress = new Set<string>();
+  private failedUntil = new Map<string, number>();
   private abortController = new AbortController();
 
   constructor(private readonly opts: PrefetcherOptions) {}
 
   async start(): Promise<ChannelSegmentsResponse | null> {
     this.stopped = false;
+    this.unsubIdle = this.opts.engine.onForegroundIdle(() => {
+      if (!this.stopped) this.schedulePump();
+    });
+
     const manifest = await this.refreshManifest();
     if (manifest && manifest.segments.length > 0) {
       this.currentSeq = manifest.segments[0].seq;
@@ -61,12 +51,12 @@ export class SegmentPrefetcher {
     this.emitStatus();
     this.schedulePump();
 
-    // Keep resource list up to date while live stream appends new segments
+    // Refresh resource list periodically so newly produced live segments enter the window
     this.refreshTimer = window.setInterval(() => {
       if (!this.stopped) {
         void this.refreshManifest().then(() => this.schedulePump());
       }
-    }, 6000);
+    }, 15_000);
 
     return manifest;
   }
@@ -77,8 +67,15 @@ export class SegmentPrefetcher {
       clearInterval(this.refreshTimer);
       this.refreshTimer = null;
     }
+    if (this.retryTimer !== null) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+    }
+    this.unsubIdle?.();
+    this.unsubIdle = null;
     this.abortController.abort();
     this.inProgress.clear();
+    this.failedUntil.clear();
     this.opts.onStatus?.({
       active: false,
       totalSegments: this.segments.length,
@@ -122,12 +119,27 @@ export class SegmentPrefetcher {
 
   private pump(): void {
     if (this.stopped) return;
+    // Yield to hls.js foreground segment loads so playback never competes for sockets
+    if (this.opts.engine.isForegroundLoading()) return;
+
+    const now = Date.now();
     const windowSegs = this.getWindowSegments();
+    let hasDeferredRetry = false;
 
     while (this.activeWorkers < CONCURRENCY) {
-      const next = windowSegs.find(
-        (seg) => !this.opts.engine.cache.has(seg.filename) && !this.inProgress.has(seg.filename)
-      );
+      if (this.opts.engine.isForegroundLoading()) break;
+
+      const next = windowSegs.find((seg) => {
+        if (this.opts.engine.cache.has(seg.filename) || this.inProgress.has(seg.filename)) {
+          return false;
+        }
+        const cooldown = this.failedUntil.get(seg.filename);
+        if (cooldown && cooldown > now) {
+          hasDeferredRetry = true;
+          return false;
+        }
+        return true;
+      });
       if (!next) break;
 
       this.activeWorkers += 1;
@@ -143,12 +155,19 @@ export class SegmentPrefetcher {
           }
         });
     }
+
+    if (hasDeferredRetry && this.retryTimer === null && !this.stopped) {
+      this.retryTimer = window.setTimeout(() => {
+        this.retryTimer = null;
+        this.schedulePump();
+      }, FAILURE_COOLDOWN_MS);
+    }
   }
 
   private async prefetchOne(seg: SegmentResource): Promise<void> {
     if (this.stopped || this.opts.engine.cache.has(seg.filename)) return;
 
-    await this.opts.engine.dedupFetch(seg.filename, async () => {
+    const result = await this.opts.engine.dedupFetch(seg.filename, async () => {
       if (this.stopped) return null;
 
       // 1. Try connected WebRTC P2P peers first
@@ -165,40 +184,46 @@ export class SegmentPrefetcher {
 
       if (this.stopped) return null;
 
-      // 2. Parallel hedged HTTP across all distributed backend nodes
+      // 2. Sequential round-robin across backend nodes with hard 10s per-attempt timeout
+      // (no parallel hedging in background prefetch so browser sockets stay uncongested).
       const edges = Array.from(new Set(this.opts.getEdgeNodes().filter(Boolean)));
       if (edges.length === 0) return null;
 
       const offset = edges.length > 1 ? Math.abs(seg.seq) % edges.length : 0;
       const rotated = [...edges.slice(offset), ...edges.slice(0, offset)];
-      const ctrl = new AbortController();
-      const onParentAbort = () => ctrl.abort();
-      this.abortController.signal.addEventListener('abort', onParentAbort, { once: true });
 
-      const attempts = rotated.map(async (edge, i) => {
-        if (i > 0) await delay(HEDGE_DELAY_MS * i);
-        if (this.stopped || ctrl.signal.aborted) throw new Error('aborted');
-        const url = `${edge.replace(/\/+$/, '')}/hls/${encodeURIComponent(this.opts.channelId)}/${encodeURIComponent(seg.filename)}`;
-        const resp = await fetch(url, { signal: ctrl.signal });
-        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-        const buf = await resp.arrayBuffer();
-        if (!buf.byteLength) throw new Error('empty');
-        return { edge, buf };
-      });
-
-      try {
-        const winner = await firstSuccess(attempts);
-        ctrl.abort();
+      for (const edge of rotated) {
         if (this.stopped) return null;
-        this.opts.engine.setActiveEdgeNode(winner.edge);
-        this.opts.engine.recordHttpDownload(seg.filename, winner.buf);
-        return winner.buf;
-      } catch {
-        return null;
-      } finally {
-        this.abortController.signal.removeEventListener('abort', onParentAbort);
+        const ctrl = new AbortController();
+        const onParentAbort = () => ctrl.abort();
+        this.abortController.signal.addEventListener('abort', onParentAbort, { once: true });
+        const timer = window.setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
+
+        try {
+          const url = `${edge.replace(/\/+$/, '')}/hls/${encodeURIComponent(this.opts.channelId)}/${encodeURIComponent(seg.filename)}`;
+          const resp = await fetch(url, { signal: ctrl.signal });
+          if (!resp.ok) continue;
+          const buf = await resp.arrayBuffer();
+          if (!buf.byteLength) continue;
+          if (this.stopped) return null;
+          this.opts.engine.setActiveEdgeNode(edge);
+          this.opts.engine.recordHttpDownload(seg.filename, buf);
+          return buf;
+        } catch {
+          // try next edge node
+        } finally {
+          clearTimeout(timer);
+          this.abortController.signal.removeEventListener('abort', onParentAbort);
+        }
       }
+      return null;
     });
+
+    if (!result && !this.stopped) {
+      this.failedUntil.set(seg.filename, Date.now() + FAILURE_COOLDOWN_MS);
+    } else {
+      this.failedUntil.delete(seg.filename);
+    }
   }
 
   private countCachedTotal(): number {

@@ -287,12 +287,14 @@ export function VideoPlayer({
         hls = new Hls({
           lowLatencyMode: false,
           startPosition: mode === 'from-start' ? 0 : -1,
-          liveSyncDurationCount: mode === 'from-start' ? 3 : 3,
+          liveSyncDurationCount: 3,
           // In from-start mode never auto-jump viewer forward to live edge!
           liveMaxLatencyDurationCount: mode === 'from-start' ? Infinity : 20,
-          maxBufferLength: mode === 'from-start' ? 45 : 30,
-          maxMaxBufferLength: 90,
+          maxBufferLength: mode === 'from-start' ? 60 : 30,
+          maxMaxBufferLength: 120,
           backBufferLength: mode === 'from-start' ? 60 : 20,
+          nudgeOffset: 0.2,
+          nudgeMaxRetry: 8,
           loader: CustomLoader as unknown as typeof Hls.DefaultConfig.loader,
         });
         hlsRef.current = hls;
@@ -302,9 +304,9 @@ export function VideoPlayer({
 
         hls.on(Hls.Events.MANIFEST_PARSED, () => {
           setStatus('playing');
-          if (mode === 'from-start') {
-            video.currentTime = 0;
-          }
+          // Let hls.js startPosition: 0 seek cleanly to the first fragment's actual PTS
+          // instead of forcing video.currentTime = 0 (which triggers an abort/stall when
+          // fragment 0's PTS is non-zero).
           void video.play().catch(() => {
             // Autoplay may be blocked until user clicks play
           });
