@@ -56,7 +56,7 @@ func (r *Reporter) Start(ctx context.Context) {
 	log.Printf("[signaling] reporting node heartbeats to %s", r.cfg.SignalingURL)
 	go func() {
 		r.sendOnce(ctx)
-		ticker := time.NewTicker(5 * time.Second)
+		ticker := time.NewTicker(10 * time.Second)
 		defer ticker.Stop()
 		for {
 			select {

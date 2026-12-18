@@ -1,7 +1,7 @@
 import { DurableObject } from 'cloudflare:workers';
 import type { BackendNodeRecord, Env, PublicChannel } from './types';
 
-const NODE_TTL_MS = 25_000;
+const NODE_TTL_MS = 35_000;
 
 export class RegistryDO extends DurableObject<Env> {
   private nodes = new Map<string, BackendNodeRecord>();

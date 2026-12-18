@@ -82,10 +82,22 @@ type VODLiveOptions struct {
 	Transcode bool   `json:"transcode"` // true = re-encode H.264/AAC for max browser compatibility
 }
 
+type vodSliceEntry struct {
+	filename      string
+	seq           int64
+	duration      float64
+	mediaStartSec float64
+	size          int
+}
+
+// StartVODLive slices the uploaded video asset ONCE into reusable HLS segments
+// (vod_000000.ts .. vod_000N.ts) and drives a lightweight Go virtual live clock.
+// Because FFmpeg runs without -re/-stream_loop and exits once slicing completes:
+//   - Origin CPU drops to 0% after initial slicing.
+//   - Disk usage stays constant at 1x movie size regardless of loop count.
+//   - On loop #2..#∞, segment filenames are reused so edge nodes hit local cache
+//     with ZERO repeat cross-node P2P bandwidth!
 func (m *Manager) StartVODLive(channelID string, opts VODLiveOptions) (*JobInfo, error) {
-	if !m.ffmpegAvailable {
-		return nil, errors.New("ffmpeg is not installed on this backend node (install ffmpeg or use HTTP push ingest / Docker image)")
-	}
 	ch, ok := m.store.GetChannel(channelID)
 	if !ok {
 		return nil, fmt.Errorf("channel %q not found", channelID)
@@ -98,50 +110,325 @@ func (m *Manager) StartVODLive(channelID string, opts VODLiveOptions) (*JobInfo,
 		return nil, fmt.Errorf("asset file missing: %w", err)
 	}
 
+	variant := "copy"
+	if opts.Transcode {
+		variant = "x264"
+	}
+	cacheDir := m.store.VODCacheDir(asset.ID, variant)
+	vodPlaylistPath := filepath.Join(cacheDir, "vod.m3u8")
+
+	alreadySliced := isVODCacheComplete(vodPlaylistPath)
+	if !alreadySliced && !m.ffmpegAvailable {
+		return nil, errors.New("ffmpeg is not installed on this backend node (install ffmpeg or use HTTP push ingest / Docker image)")
+	}
+
 	m.Stop(channelID)
 
-	workDir := m.store.LiveDir(channelID)
-	_ = os.RemoveAll(workDir)
-	if err := os.MkdirAll(workDir, 0o755); err != nil {
-		return nil, err
+	if !alreadySliced {
+		_ = os.RemoveAll(cacheDir)
+		if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+			return nil, err
+		}
 	}
-
-	playlistPath := filepath.Join(workDir, "index.m3u8")
-	segmentPattern := filepath.Join(workDir, "seg_%06d.ts")
-
-	args := []string{"-hide_banner", "-loglevel", "warning", "-re"}
-	if opts.Loop {
-		args = append(args, "-stream_loop", "-1")
-	}
-	args = append(args, "-i", asset.Path)
-	if opts.Transcode {
-		args = append(args,
-			"-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency",
-			"-g", "48", "-keyint_min", "48", "-sc_threshold", "0",
-			"-c:a", "aac", "-b:a", "128k", "-ar", "48000",
-		)
-	} else {
-		args = append(args, "-c:v", "copy", "-c:a", "aac", "-b:a", "128k")
-	}
-	args = append(args,
-		"-f", "hls",
-		"-hls_time", "2",
-		"-hls_list_size", "8",
-		"-hls_flags", "delete_segments+independent_segments+temp_file+omit_endlist",
-		"-hls_segment_filename", segmentPattern,
-		playlistPath,
-	)
 
 	ch.SourceType = media.SourceVODLive
 	ch.Live = true
 	ch.OriginNodeID = m.cfg.NodeID
 	ch.CurrentAssetID = asset.ID
 	ch.StartedAt = time.Now().UnixMilli()
+	ch.LatestSeq = 0
 	ch = m.store.PutChannel(ch)
 	m.mesh.AnnounceChannel(ch)
 
-	info := m.spawnFFmpegJob(ch, media.SourceVODLive, asset.ID, asset.OriginalName, workDir, args)
+	info := m.spawnVODVirtualLiveJob(ch, asset, cacheDir, vodPlaylistPath, alreadySliced, opts)
 	return &info, nil
+}
+
+func (m *Manager) spawnVODVirtualLiveJob(
+	ch *media.Channel,
+	asset *media.Asset,
+	cacheDir, vodPlaylistPath string,
+	alreadySliced bool,
+	opts VODLiveOptions,
+) JobInfo {
+	ctx, cancel := context.WithCancel(context.Background())
+	job := &activeJob{
+		info: JobInfo{
+			ChannelID:  ch.ID,
+			SourceType: media.SourceVODLive,
+			AssetID:    asset.ID,
+			InputURL:   asset.OriginalName,
+			StartedAt:  time.Now().UnixMilli(),
+			Running:    true,
+		},
+		cancel: cancel,
+		done:   make(chan struct{}),
+	}
+
+	m.mu.Lock()
+	m.jobs[ch.ID] = job
+	m.mu.Unlock()
+
+	go func() {
+		defer close(job.done)
+		defer cancel()
+
+		var (
+			entriesMu    sync.RWMutex
+			entries      []vodSliceEntry
+			slicingDone  bool
+			slicingErr   error
+			registered   = make(map[string]bool)
+			accumSec     float64
+		)
+
+		syncCacheDir := func() {
+			rawPl, err := os.ReadFile(vodPlaylistPath)
+			if err != nil {
+				return
+			}
+			plStr := string(rawPl)
+			parsed := parseOrderedPlaylist(plStr)
+			if len(parsed) == 0 {
+				return
+			}
+
+			entriesMu.Lock()
+			defer entriesMu.Unlock()
+			for _, item := range parsed {
+				if registered[item.filename] {
+					continue
+				}
+				srcPath := filepath.Join(cacheDir, item.filename)
+				st, err := os.Stat(srcPath)
+				if err != nil || st.Size() == 0 {
+					continue
+				}
+				seq := int64(len(entries))
+				entry := vodSliceEntry{
+					filename:      item.filename,
+					seq:           seq,
+					duration:      item.duration,
+					mediaStartSec: accumSec,
+					size:          int(st.Size()),
+				}
+				if err := m.store.RegisterDiskSegment(ch.ID, entry.filename, srcPath, entry.seq, entry.duration, entry.mediaStartSec, entry.size); err != nil {
+					log.Printf("[vod:%s] failed registering %s: %v", ch.ID, entry.filename, err)
+					continue
+				}
+				accumSec += entry.duration
+				entries = append(entries, entry)
+				registered[item.filename] = true
+			}
+		}
+
+		// Phase 1: Ensure the movie is sliced once (background goroutine so playback starts within ~1s!)
+		if alreadySliced {
+			syncCacheDir()
+			entriesMu.Lock()
+			slicingDone = true
+			entriesMu.Unlock()
+			log.Printf("[vod:%s] reusing pre-sliced VOD cache (%d segments) from %s", ch.ID, len(entries), cacheDir)
+		} else {
+			segmentPattern := filepath.Join(cacheDir, "vod_%06d.ts")
+			args := []string{"-hide_banner", "-loglevel", "warning", "-i", asset.Path}
+			if opts.Transcode {
+				args = append(args,
+					"-c:v", "libx264", "-preset", "veryfast",
+					"-g", "48", "-keyint_min", "48", "-sc_threshold", "0",
+					"-c:a", "aac", "-b:a", "128k", "-ar", "48000",
+				)
+			} else {
+				args = append(args, "-c:v", "copy", "-c:a", "aac", "-b:a", "128k")
+			}
+			args = append(args,
+				"-f", "hls",
+				"-hls_time", "2",
+				"-hls_list_size", "0",
+				"-hls_playlist_type", "event",
+				"-hls_flags", "independent_segments+temp_file",
+				"-hls_segment_filename", segmentPattern,
+				vodPlaylistPath,
+			)
+
+			go func() {
+				log.Printf("[vod:%s] starting single-pass VOD slicer: %s %s", ch.ID, m.ffmpegPath, strings.Join(args, " "))
+				cmd := exec.CommandContext(ctx, m.ffmpegPath, args...)
+				cmd.Stdout = os.Stdout
+				cmd.Stderr = os.Stderr
+				err := cmd.Run()
+				syncCacheDir()
+				entriesMu.Lock()
+				slicingDone = true
+				slicingErr = err
+				count := len(entries)
+				entriesMu.Unlock()
+				if err != nil && !errors.Is(err, context.Canceled) {
+					log.Printf("[vod:%s] single-pass slicer failed: %v", ch.ID, err)
+				} else if err == nil {
+					log.Printf("[vod:%s] single-pass slicing finished (%d segments); FFmpeg exited (0%% CPU)", ch.ID, count)
+				}
+			}()
+		}
+
+		// Phase 2: Virtual Live Loop Clock — advances live index.m3u8 in real time
+		type windowItem struct {
+			entry         vodSliceEntry
+			discontinuity bool
+		}
+		var liveWindow []windowItem
+		var liveSeq int64
+		var runErr error
+
+		for {
+			if ctx.Err() != nil {
+				break
+			}
+
+			entriesMu.RLock()
+			done := slicingDone
+			sErr := slicingErr
+			total := len(entries)
+			entriesMu.RUnlock()
+
+			if !done {
+				syncCacheDir()
+				entriesMu.RLock()
+				total = len(entries)
+				done = slicingDone
+				sErr = slicingErr
+				entriesMu.RUnlock()
+			}
+
+			if total == 0 {
+				if done {
+					runErr = sErr
+					break
+				}
+				select {
+				case <-ctx.Done():
+					break
+				case <-time.After(150 * time.Millisecond):
+					continue
+				}
+			}
+
+			var idx int
+			if done {
+				if !opts.Loop && int(liveSeq) >= total {
+					// Single-play VOD reached the end cleanly
+					break
+				}
+				idx = int(liveSeq % int64(total))
+			} else {
+				if int(liveSeq) >= total {
+					// Slicer still catching up to playback cursor; wait briefly
+					select {
+					case <-ctx.Done():
+						break
+					case <-time.After(150 * time.Millisecond):
+						continue
+					}
+				}
+				idx = int(liveSeq)
+			}
+
+			entriesMu.RLock()
+			cur := entries[idx]
+			entriesMu.RUnlock()
+
+			discontinuity := idx == 0 && liveSeq > 0
+			liveWindow = append(liveWindow, windowItem{
+				entry:         cur,
+				discontinuity: discontinuity,
+			})
+			if len(liveWindow) > 8 {
+				liveWindow = liveWindow[len(liveWindow)-8:]
+			}
+
+			firstMediaSeq := liveSeq - int64(len(liveWindow)) + 1
+			if firstMediaSeq < 0 {
+				firstMediaSeq = 0
+			}
+
+			targetDur := 2
+			for _, w := range liveWindow {
+				if d := int(w.entry.duration + 0.99); d > targetDur {
+					targetDur = d
+				}
+			}
+
+			var pl strings.Builder
+			pl.WriteString("#EXTM3U\n")
+			pl.WriteString("#EXT-X-VERSION:3\n")
+			pl.WriteString(fmt.Sprintf("#EXT-X-TARGETDURATION:%d\n", targetDur))
+			pl.WriteString(fmt.Sprintf("#EXT-X-MEDIA-SEQUENCE:%d\n", firstMediaSeq))
+			for i, w := range liveWindow {
+				if i > 0 && w.discontinuity {
+					pl.WriteString("#EXT-X-DISCONTINUITY\n")
+				}
+				pl.WriteString(fmt.Sprintf("#EXTINF:%.3f,\n%s\n", w.entry.duration, w.entry.filename))
+			}
+			livePlaylist := pl.String()
+			m.store.PutPlaylist(ch.ID, livePlaylist)
+
+			latestCh, _ := m.store.GetChannel(ch.ID)
+			if latestCh != nil {
+				latestCh.LatestSeq = liveSeq
+				latestCh.UpdatedAt = time.Now().UnixMilli()
+				latestCh = m.store.PutChannel(latestCh)
+			}
+
+			// Announce with the REUSABLE canonical filename + seq so edge nodes reuse
+			// their cached copy on loop #2..#∞ with ZERO repeat segment transfers!
+			announceSeg := &media.Segment{
+				ChannelID:     ch.ID,
+				Filename:      cur.filename,
+				Seq:           cur.seq,
+				Duration:      cur.duration,
+				MediaStartSec: cur.mediaStartSec,
+				Data:          make([]byte, 0), // size metadata carried via Size in AnnounceSegmentMeta
+				OriginNodeID:  m.cfg.NodeID,
+			}
+			m.mesh.AnnounceSegmentMeta(latestCh, announceSeg, cur.size, livePlaylist)
+
+			liveSeq++
+
+			// Pace next tick by this segment's real playback duration (bootstrap first 3 quickly
+			// so players have a ready 6s initial live window immediately on start!)
+			if liveSeq <= 3 {
+				continue
+			}
+			waitDur := time.Duration(cur.duration * float64(time.Second))
+			if waitDur < 500*time.Millisecond {
+				waitDur = 500 * time.Millisecond
+			}
+			select {
+			case <-ctx.Done():
+				break
+			case <-time.After(waitDur):
+			}
+		}
+
+		m.mu.Lock()
+		if current, ok := m.jobs[ch.ID]; ok && current == job {
+			current.info.Running = false
+			if runErr != nil && !errors.Is(runErr, context.Canceled) {
+				current.info.LastError = runErr.Error()
+			}
+			delete(m.jobs, ch.ID)
+		}
+		m.mu.Unlock()
+
+		if latest, exists := m.store.GetChannel(ch.ID); exists && latest.OriginNodeID == m.cfg.NodeID && latest.StartedAt == ch.StartedAt {
+			latest.Live = false
+			latest.SourceType = media.SourceIdle
+			latest = m.store.PutChannel(latest)
+			m.mesh.AnnounceChannel(latest)
+		}
+	}()
+
+	return job.info
 }
 
 type LiveListenOptions struct {
@@ -403,7 +690,7 @@ func (m *Manager) spawnFFmpegJob(ch *media.Channel, srcType media.SourceType, as
 		}
 		m.mu.Unlock()
 
-		if latest, exists := m.store.GetChannel(ch.ID); exists && latest.OriginNodeID == m.cfg.NodeID {
+		if latest, exists := m.store.GetChannel(ch.ID); exists && latest.OriginNodeID == m.cfg.NodeID && latest.StartedAt == ch.StartedAt {
 			latest.Live = false
 			latest.SourceType = media.SourceIdle
 			latest = m.store.PutChannel(latest)
@@ -502,10 +789,23 @@ func parseSeq(filename string, fallback int64) int64 {
 
 func parsePlaylistDurations(playlist string) map[string]float64 {
 	out := make(map[string]float64)
+	for _, item := range parseOrderedPlaylist(playlist) {
+		out[item.filename] = item.duration
+	}
+	return out
+}
+
+type playlistSegmentItem struct {
+	filename string
+	duration float64
+}
+
+func parseOrderedPlaylist(playlist string) []playlistSegmentItem {
 	if playlist == "" {
-		return out
+		return nil
 	}
 	lines := strings.Split(playlist, "\n")
+	var out []playlistSegmentItem
 	var pendingDur float64
 	for _, raw := range lines {
 		line := strings.TrimSpace(raw)
@@ -518,11 +818,25 @@ func parsePlaylistDurations(playlist string) map[string]float64 {
 				pendingDur = d
 			}
 		} else if line != "" && !strings.HasPrefix(line, "#") {
-			if pendingDur > 0 {
-				out[filepath.Base(line)] = pendingDur
-				pendingDur = 0
+			dur := pendingDur
+			if dur <= 0 {
+				dur = 2.0
 			}
+			out = append(out, playlistSegmentItem{
+				filename: filepath.Base(line),
+				duration: dur,
+			})
+			pendingDur = 0
 		}
 	}
 	return out
+}
+
+func isVODCacheComplete(playlistPath string) bool {
+	raw, err := os.ReadFile(playlistPath)
+	if err != nil {
+		return false
+	}
+	text := string(raw)
+	return strings.Contains(text, "#EXT-X-ENDLIST") && len(parseOrderedPlaylist(text)) > 0
 }

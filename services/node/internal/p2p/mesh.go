@@ -25,7 +25,7 @@ const (
 	GossipChannelUpdate   = "channel_update"
 	defaultMaxHops        = 6
 	defaultFanout         = 4
-	peerExpireAfter       = 30 * time.Second
+	peerExpireAfter       = 60 * time.Second
 )
 
 type PeerInfo struct {
@@ -127,7 +127,7 @@ func (m *Mesh) Start(ctx context.Context) {
 	// Immediate bootstrap dial
 	go m.dialBootstrapPeers(ctx)
 
-	ticker := time.NewTicker(5 * time.Second)
+	ticker := time.NewTicker(15 * time.Second)
 	cleanupTicker := time.NewTicker(30 * time.Second)
 	go func() {
 		defer ticker.Stop()
@@ -296,6 +296,15 @@ func (m *Mesh) UpsertPeer(p PeerInfo) {
 	m.peers[p.NodeID] = &cp
 }
 
+func (m *Mesh) hasOtherPeers(excludeNodeID string) bool {
+	for _, p := range m.ListPeers() {
+		if p.NodeID != excludeNodeID && p.NodeID != m.cfg.NodeID {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *Mesh) HasPeer(nodeID string) bool {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -346,6 +355,13 @@ func (m *Mesh) AnnounceSegment(ch *media.Channel, seg *media.Segment, playlist s
 	if seg == nil {
 		return
 	}
+	m.AnnounceSegmentMeta(ch, seg, len(seg.Data), playlist)
+}
+
+func (m *Mesh) AnnounceSegmentMeta(ch *media.Channel, seg *media.Segment, size int, playlist string) {
+	if seg == nil {
+		return
+	}
 	var chCopy *media.Channel
 	if ch != nil {
 		c := *ch
@@ -367,7 +383,7 @@ func (m *Mesh) AnnounceSegment(ch *media.Channel, seg *media.Segment, playlist s
 			Seq:           seg.Seq,
 			Duration:      seg.Duration,
 			MediaStartSec: seg.MediaStartSec,
-			Size:          len(seg.Data),
+			Size:          size,
 			OriginNodeID:  seg.OriginNodeID,
 			Playlist:      playlist,
 		},
@@ -406,17 +422,22 @@ func (m *Mesh) HandleGossip(msg GossipMessage) {
 			m.store.PutPlaylist(msg.Segment.ChannelID, msg.Segment.Playlist)
 		}
 
-		if m.cfg.PrefetchSegments && !m.store.HasSegment(msg.Segment.ChannelID, msg.Segment.Filename) {
+		shouldPrefetch := m.cfg.PrefetchSegments &&
+			(!m.cfg.DemandPrefetch || m.store.HasActiveViewers(msg.Segment.ChannelID, 60*time.Second))
+		if shouldPrefetch && !m.store.HasSegment(msg.Segment.ChannelID, msg.Segment.Filename) {
+			senderID := msg.SenderID
 			go func(meta media.SegmentMeta, ch *media.Channel) {
-				ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+				ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 				defer cancel()
 				seg, err := m.FetchSegmentP2P(ctx, meta.ChannelID, meta.Filename, meta.Seq, meta.Duration, meta.MediaStartSec)
 				if err != nil {
 					log.Printf("[p2p] prefetch %s/%s failed: %v", meta.ChannelID, meta.Filename, err)
 					return
 				}
-				// Re-announce ourselves as a new P2P holder so downstream peers can fetch from us!
-				m.AnnounceSegment(ch, seg, meta.Playlist)
+				// Only re-announce ourselves if there are downstream peers besides the sender
+				if m.hasOtherPeers(senderID) {
+					m.AnnounceSegment(ch, seg, "")
+				}
 			}(*msg.Segment, msg.Channel)
 		}
 	}

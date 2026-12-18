@@ -172,7 +172,8 @@ type Store struct {
 	channels        map[string]*Channel
 	assets          map[string]*Asset
 	playlists       map[string]*playlistRecord
-	channelTimeline map[string][]*SegmentInfo // full retained timeline (10m live / full VOD)
+	channelTimeline  map[string][]*SegmentInfo // full retained timeline (10m live / full VOD)
+	lastViewerAccess map[string]int64          // channelID -> last viewer request timestamp (ms)
 
 	lruList *list.List
 	lruMap  map[string]*list.Element
@@ -195,6 +196,9 @@ func NewStore(nodeID, role, dataDir string, maxCacheMB int) (*Store, error) {
 	if err := os.MkdirAll(filepath.Join(dataDir, "segments"), 0o755); err != nil {
 		return nil, err
 	}
+	if err := os.MkdirAll(filepath.Join(dataDir, "vod-cache"), 0o755); err != nil {
+		return nil, err
+	}
 
 	maxBytes := int64(maxCacheMB) * 1024 * 1024
 	if maxBytes <= 0 {
@@ -210,7 +214,8 @@ func NewStore(nodeID, role, dataDir string, maxCacheMB int) (*Store, error) {
 		channels:        make(map[string]*Channel),
 		assets:          make(map[string]*Asset),
 		playlists:       make(map[string]*playlistRecord),
-		channelTimeline: make(map[string][]*SegmentInfo),
+		channelTimeline:  make(map[string][]*SegmentInfo),
+		lastViewerAccess: make(map[string]int64),
 		lruList:         list.New(),
 		lruMap:          make(map[string]*list.Element),
 	}
@@ -260,6 +265,42 @@ func (s *Store) AssetsDir() string {
 
 func (s *Store) LiveDir(channelID string) string {
 	return filepath.Join(s.dataDir, "live", sanitizeID(channelID))
+}
+
+func (s *Store) VODCacheDir(assetID, variant string) string {
+	return filepath.Join(s.dataDir, "vod-cache", sanitizeID(assetID)+"-"+sanitizeID(variant))
+}
+
+func (s *Store) ClearAssetCache(assetID string) {
+	prefix := sanitizeID(assetID) + "-"
+	cacheRoot := filepath.Join(s.dataDir, "vod-cache")
+	entries, err := os.ReadDir(cacheRoot)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), prefix) {
+			_ = os.RemoveAll(filepath.Join(cacheRoot, e.Name()))
+		}
+	}
+}
+
+// TouchChannelViewer records recent viewer activity on this node for demand-driven P2P prefetching.
+func (s *Store) TouchChannelViewer(channelID string) {
+	s.mu.Lock()
+	s.lastViewerAccess[channelID] = time.Now().UnixMilli()
+	s.mu.Unlock()
+}
+
+// HasActiveViewers reports whether any viewer accessed channelID on this node within the given window.
+func (s *Store) HasActiveViewers(channelID string, within time.Duration) bool {
+	s.mu.RLock()
+	last := s.lastViewerAccess[channelID]
+	s.mu.RUnlock()
+	if last == 0 {
+		return false
+	}
+	return time.Since(time.UnixMilli(last)) <= within
 }
 
 func (s *Store) SegmentsDir(channelID string) string {
@@ -451,6 +492,75 @@ func (s *Store) DeleteAsset(id string) (*Asset, bool) {
 
 func segmentKey(channelID, filename string) string {
 	return channelID + "/" + filename
+}
+
+// RegisterDiskSegment indexes a segment file already on disk (e.g. from single-pass VOD slicing)
+// into SegmentsDir via hardlink/copy and updates the channel timeline without evicting hot RAM LRU.
+func (s *Store) RegisterDiskSegment(channelID, filename, srcPath string, seq int64, duration, mediaStartSec float64, size int) error {
+	segDir := s.SegmentsDir(channelID)
+	if err := os.MkdirAll(segDir, 0o755); err != nil {
+		return err
+	}
+	dstPath := filepath.Join(segDir, filepath.Base(filename))
+	if _, err := os.Stat(dstPath); err != nil {
+		// Try zero-copy hardlink first; fall back to file copy across filesystems
+		if linkErr := os.Link(srcPath, dstPath); linkErr != nil {
+			raw, readErr := os.ReadFile(srcPath)
+			if readErr != nil {
+				return readErr
+			}
+			tmpPath := dstPath + ".tmp"
+			if writeErr := os.WriteFile(tmpPath, raw, 0o644); writeErr != nil {
+				return writeErr
+			}
+			if renErr := os.Rename(tmpPath, dstPath); renErr != nil {
+				return renErr
+			}
+		}
+	}
+
+	if duration <= 0 {
+		duration = 2.0
+	}
+	now := time.Now().UnixMilli()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	timeline := s.channelTimeline[channelID]
+	replaced := false
+	for i, existing := range timeline {
+		if existing.Filename == filename {
+			timeline[i] = &SegmentInfo{
+				Filename:      filename,
+				Seq:           seq,
+				Duration:      duration,
+				Size:          size,
+				MediaStartSec: mediaStartSec,
+				CreatedAt:     now,
+			}
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		timeline = append(timeline, &SegmentInfo{
+			Filename:      filename,
+			Seq:           seq,
+			Duration:      duration,
+			Size:          size,
+			MediaStartSec: mediaStartSec,
+			CreatedAt:     now,
+		})
+		if len(timeline) >= 2 && timeline[len(timeline)-2].Seq > seq {
+			sort.Slice(timeline, func(i, j int) bool {
+				return timeline[i].Seq < timeline[j].Seq
+			})
+		}
+	}
+	s.channelTimeline[channelID] = timeline
+	s.originBytes.Add(int64(size))
+	return nil
 }
 
 func (s *Store) PutSegment(seg *Segment) {

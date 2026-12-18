@@ -24,6 +24,7 @@ type Config struct {
 	FFmpegBin        string
 	MaxCacheMB       int
 	PrefetchSegments bool
+	DemandPrefetch   bool
 	RTMPPort         int
 	SRTPort          int
 }
@@ -53,6 +54,7 @@ func Load() *Config {
 	flag.StringVar(&cfg.FFmpegBin, "ffmpeg", envOr("FFMPEG_BIN", "ffmpeg"), "Path to ffmpeg binary")
 	flag.IntVar(&cfg.MaxCacheMB, "max-cache-mb", envInt("MAX_CACHE_MB", 256), "Max in-memory HLS segment cache size in MB")
 	flag.BoolVar(&cfg.PrefetchSegments, "prefetch", envBool("PREFETCH_SEGMENTS", true), "Automatically prefetch announced live segments from P2P peers")
+	flag.BoolVar(&cfg.DemandPrefetch, "demand-prefetch", envBool("DEMAND_PREFETCH", true), "Only prefetch live segments when this node has active viewers (saves idle P2P bandwidth)")
 	flag.IntVar(&cfg.RTMPPort, "rtmp-port", envInt("RTMP_PORT", 1935), "RTMP ingest listen port")
 	flag.IntVar(&cfg.SRTPort, "srt-port", envInt("SRT_PORT", 9000), "SRT ingest listen port")
 	flag.Parse()

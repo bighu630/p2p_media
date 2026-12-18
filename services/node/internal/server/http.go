@@ -118,6 +118,7 @@ func (s *Server) handleListChannels(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleHLSPlaylist(w http.ResponseWriter, r *http.Request) {
 	channelID := r.PathValue("channel")
+	s.store.TouchChannelViewer(channelID)
 	pl, ok := s.store.GetPlaylist(channelID)
 	cacheStatus := "HIT"
 	if !ok {
@@ -139,6 +140,7 @@ func (s *Server) handleHLSPlaylist(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleHLSDVRPlaylist(w http.ResponseWriter, r *http.Request) {
 	channelID := r.PathValue("channel")
+	s.store.TouchChannelViewer(channelID)
 	// Edge nodes sync authoritative segment list from peers if they may be missing older segments
 	if s.cfg.Role == "edge" {
 		s.mesh.EnsureSegmentListSynced(r.Context(), channelID)
@@ -164,6 +166,7 @@ func (s *Server) handleHLSDVRPlaylist(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleListChannelSegments(w http.ResponseWriter, r *http.Request) {
 	channelID := r.PathValue("channel")
+	s.store.TouchChannelViewer(channelID)
 	if s.cfg.Role == "edge" {
 		s.mesh.EnsureSegmentListSynced(r.Context(), channelID)
 	}
@@ -185,6 +188,7 @@ func (s *Server) handleListChannelSegments(w http.ResponseWriter, r *http.Reques
 
 func (s *Server) handleHLSSegment(w http.ResponseWriter, r *http.Request) {
 	channelID := r.PathValue("channel")
+	s.store.TouchChannelViewer(channelID)
 	filename := r.PathValue("filename")
 	if !isSafeFilename(filename) {
 		http.Error(w, "invalid segment filename", http.StatusBadRequest)
@@ -481,6 +485,7 @@ func (s *Server) handleAdminDeleteAsset(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	_ = os.Remove(asset.Path)
+	s.store.ClearAssetCache(assetID)
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": assetID})
 }
 

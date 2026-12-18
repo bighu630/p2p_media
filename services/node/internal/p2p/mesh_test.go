@@ -232,3 +232,94 @@ func TestDVRRetentionAndEdgeFromStartPlayback(t *testing.T) {
 		t.Fatalf("unexpected historical segment from lateEdge (status=%d len=%d)", segRes.StatusCode, len(segBytes))
 	}
 }
+
+func TestDemandPrefetchAndVODLoopZeroRepeatTraffic(t *testing.T) {
+	ctx := context.Background()
+
+	origin := startTestNode(t, "origin-opt", "origin", false, nil)
+	edge := startTestNode(t, "edge-opt", "edge", true, []string{origin.ts.URL})
+	edge.cfg.DemandPrefetch = true
+
+	if err := edge.mesh.DialPeer(ctx, origin.ts.URL); err != nil {
+		t.Fatalf("edge dial origin failed: %v", err)
+	}
+
+	// 1. With ZERO viewers on edge, announcing vod_000000.ts should transfer 0 bytes to edge
+	ch, _ := origin.store.GetChannel("cinema-1")
+	ch.Live = true
+	ch.SourceType = media.SourceVODLive
+	ch.StartedAt = time.Now().UnixMilli()
+	origin.store.PutChannel(ch)
+
+	payload0 := bytes.Repeat([]byte{0x47, 0x11}, 1024)
+	seg0 := &media.Segment{
+		ChannelID:    "cinema-1",
+		Filename:     "vod_000000.ts",
+		Seq:          0,
+		Duration:     2.0,
+		Data:         payload0,
+		OriginNodeID: "origin-opt",
+	}
+	origin.store.PutSegment(seg0)
+	plLoop1 := "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:2.000,\nvod_000000.ts\n"
+	origin.store.PutPlaylist("cinema-1", plLoop1)
+	origin.mesh.AnnounceSegment(ch, seg0, plLoop1)
+
+	time.Sleep(250 * time.Millisecond)
+	if edge.store.Stats().P2PReceivedBytes != 0 {
+		t.Fatalf("expected 0 P2P bytes on idle edge with DemandPrefetch=true, got %d", edge.store.Stats().P2PReceivedBytes)
+	}
+
+	// 2. A viewer hits edge's playlist -> marks cinema-1 active on edge!
+	resp, err := http.Get(edge.ts.URL + "/hls/cinema-1/index.m3u8")
+	if err != nil {
+		t.Fatalf("viewer playlist request failed: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 playlist on edge, got %d", resp.StatusCode)
+	}
+
+	// Now origin announces vod_000001.ts -> active edge prefetches it once!
+	payload1 := bytes.Repeat([]byte{0x47, 0x22}, 1024)
+	seg1 := &media.Segment{
+		ChannelID:    "cinema-1",
+		Filename:     "vod_000001.ts",
+		Seq:          1,
+		Duration:     2.0,
+		Data:         payload1,
+		OriginNodeID: "origin-opt",
+	}
+	origin.store.PutSegment(seg1)
+	plLoop1b := "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:1\n#EXTINF:2.000,\nvod_000001.ts\n"
+	origin.mesh.AnnounceSegment(ch, seg1, plLoop1b)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if edge.store.HasSegment("cinema-1", "vod_000001.ts") {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !edge.store.HasSegment("cinema-1", "vod_000001.ts") {
+		t.Fatalf("expected active edge to prefetch vod_000001.ts")
+	}
+	bytesAfterLoop1 := edge.store.Stats().P2PReceivedBytes
+	if bytesAfterLoop1 != int64(len(payload1)) {
+		t.Fatalf("expected P2PReceivedBytes=%d, got %d", len(payload1), bytesAfterLoop1)
+	}
+
+	// 3. Loop #2 wraps around and re-announces the SAME reusable filename vod_000001.ts
+	// with a new MEDIA-SEQUENCE -> edge must update playlist with ZERO extra P2P bytes!
+	plLoop2 := "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:100\n#EXT-X-DISCONTINUITY\n#EXTINF:2.000,\nvod_000001.ts\n"
+	origin.mesh.AnnounceSegmentMeta(ch, seg1, len(payload1), plLoop2)
+
+	time.Sleep(250 * time.Millisecond)
+	if edge.store.Stats().P2PReceivedBytes != bytesAfterLoop1 {
+		t.Fatalf("expected ZERO repeat P2P traffic on VOD loop #2, got %d -> %d", bytesAfterLoop1, edge.store.Stats().P2PReceivedBytes)
+	}
+	gotPl, ok := edge.store.GetPlaylist("cinema-1")
+	if !ok || !bytes.Contains([]byte(gotPl), []byte("#EXT-X-MEDIA-SEQUENCE:100")) {
+		t.Fatalf("expected edge playlist updated to loop #2 sequence, got: %s", gotPl)
+	}
+}

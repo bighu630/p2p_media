@@ -50,6 +50,7 @@ export function VideoPlayer({
   edgeNodesRef.current = edgeNodes;
 
   const segStartBySeqRef = useRef<Map<number, number>>(new Map());
+  const segStartByFilenameRef = useRef<Map<string, number>>(new Map());
   const fragAnchorRef = useRef<FragAnchor | null>(null);
   const timelineDanmakuRef = useRef<ChatMessage[]>([]);
   const replayedIdsRef = useRef<Set<string>>(new Set());
@@ -186,8 +187,10 @@ export function VideoPlayer({
       const manifest = await fetchChannelSegments(edgeNodesRef.current, channelId);
       if (!active || !manifest) return;
       const map = segStartBySeqRef.current;
+      const fnMap = segStartByFilenameRef.current;
       for (const seg of manifest.segments) {
         map.set(seg.seq, seg.mediaStartSec);
+        fnMap.set(seg.filename, seg.mediaStartSec);
       }
     };
     void syncSegmentMap();
@@ -342,8 +345,10 @@ export function VideoPlayer({
           getEdgeNodes: () => edgeNodesRef.current,
           onManifest: (manifest) => {
             const map = segStartBySeqRef.current;
+            const fnMap = segStartByFilenameRef.current;
             for (const seg of manifest.segments) {
               map.set(seg.seq, seg.mediaStartSec);
+              fnMap.set(seg.filename, seg.mediaStartSec);
             }
           },
           onStatus: (st) => {
@@ -391,10 +396,17 @@ export function VideoPlayer({
 
         hls.on(Hls.Events.FRAG_CHANGED, (_ev, data) => {
           const sn = typeof data.frag.sn === 'number' ? data.frag.sn : Number(data.frag.sn);
+          const fragUrl = (data.frag.url || '').split('?')[0];
+          const fragFilename = fragUrl.slice(fragUrl.lastIndexOf('/') + 1);
           if (Number.isFinite(sn)) {
-            const mappedStart = segStartBySeqRef.current.get(sn);
+            const byName = fragFilename ? segStartByFilenameRef.current.get(fragFilename) : undefined;
+            const bySeq = segStartBySeqRef.current.get(sn);
             const mediaStartSec =
-              typeof mappedStart === 'number' ? mappedStart : sn * segmentDurationRef.current;
+              typeof byName === 'number'
+                ? byName
+                : typeof bySeq === 'number'
+                  ? bySeq
+                  : sn * segmentDurationRef.current;
             fragAnchorRef.current = {
               sn,
               fragStart: data.frag.start,
