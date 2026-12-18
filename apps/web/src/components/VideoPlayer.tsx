@@ -72,6 +72,30 @@ export function VideoPlayer({
   const [danmakus, setDanmakus] = useState<DanmakuBubble[]>([]);
   const [reloadNonce, setReloadNonce] = useState(0);
 
+  // Admin switched the room source (new epoch): every viewer follows the new source, in LIVE mode.
+  const epochRef = useRef<number | undefined>(channelEpoch);
+  useEffect(() => {
+    const prev = epochRef.current;
+    epochRef.current = channelEpoch;
+    if (prev !== undefined && channelEpoch !== undefined && prev !== channelEpoch) {
+      if (modeRef.current !== 'live') setMode('live');
+    }
+  }, [channelEpoch]);
+
+  // Admin stopped the room: stop at once for everyone. Admin started it again: reconnect automatically.
+  const liveRef = useRef(isLive);
+  useEffect(() => {
+    const prev = liveRef.current;
+    liveRef.current = isLive;
+    if (prev && !isLive) {
+      setStatus('offline');
+      hlsRef.current?.stopLoad();
+      videoRef.current?.pause();
+    } else if (!prev && isLive) {
+      setReloadNonce((n) => n + 1);
+    }
+  }, [isLive]);
+
   const spawnBubble = useCallback((msg: ChatMessage) => {
     if (!msg.danmaku || !showDanmakuRef.current) return;
     const bubble: DanmakuBubble = {
@@ -218,6 +242,16 @@ export function VideoPlayer({
 
     let prefetcher: SegmentPrefetcher | null = null;
     let hls: Hls | null = null;
+    let retryTimer: number | null = null;
+    const scheduleRetry = () => {
+      // The room is still live (e.g. edge still catching up after a source switch):
+      // retry quietly instead of leaving the viewer on an error screen.
+      if (retryTimer !== null || cancelled) return;
+      retryTimer = window.setTimeout(() => {
+        retryTimer = null;
+        if (!cancelled && liveRef.current) setReloadNonce((n) => n + 1);
+      }, 4000);
+    };
 
     const bootPlayer = async () => {
       // In "从头开始播放" mode: first fetch server segment resource list and start sliding-window
@@ -300,12 +334,11 @@ export function VideoPlayer({
 
         hls.on(Hls.Events.ERROR, (_ev, data) => {
           if (data.fatal) {
-            if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
-              setStatus('offline');
-            } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+            if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
               hls?.recoverMediaError();
             } else {
               setStatus('offline');
+              scheduleRetry();
             }
           }
         });
@@ -326,12 +359,13 @@ export function VideoPlayer({
 
     return () => {
       cancelled = true;
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
       prefetcher?.stop();
       prefetcherRef.current = null;
       hls?.destroy();
       hlsRef.current = null;
     };
-  }, [channelId, p2pEngine, mode, reloadNonce, segmentDuration]);
+  }, [channelId, channelEpoch, p2pEngine, mode, reloadNonce, segmentDuration]);
 
   const handlePlayFromStart = () => {
     replayedIdsRef.current.clear();

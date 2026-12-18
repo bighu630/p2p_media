@@ -55,6 +55,7 @@ export function AdminPage({ onNavigate }: AdminPageProps) {
 
   const [uploadProgress, setUploadProgress] = useState<number | null>(null);
   const [loopVod, setLoopVod] = useState(true);
+  const [switchAssetId, setSwitchAssetId] = useState('');
   const [transcodeVod, setTranscodeVod] = useState(false);
   const [transcodeLive, setTranscodeLive] = useState(false);
   const [peerUrlInput, setPeerUrlInput] = useState('');
@@ -295,6 +296,24 @@ export function AdminPage({ onNavigate }: AdminPageProps) {
   };
 
   const selectedChannel = channels.find((c) => c.id === selectedChannelId) || null;
+
+  // Room master switch: keep the asset picker aligned with the channel's current source.
+  useEffect(() => {
+    if (switchAssetId && assets.some((a) => a.id === switchAssetId)) return;
+    const cur = channels.find((c) => c.id === selectedChannelId)?.currentAssetId;
+    setSwitchAssetId(cur || assets[0]?.id || '');
+  }, [selectedChannelId, channels, assets, switchAssetId]);
+
+  const assetName = (id?: string) =>
+    (id && assets.find((a) => a.id === id)?.originalName) || id || '';
+  const sourceLabel: Record<string, string> = {
+    idle: '空闲',
+    vod_live: '影片直播 (VOD 循环)',
+    rtmp: 'RTMP 推流',
+    srt: 'SRT 推流',
+    http_push: 'HTTP HLS 推流',
+  };
+
   const hostName = (() => {
     try {
       return new URL(targetNodeUrl).hostname;
@@ -459,6 +478,89 @@ export function AdminPage({ onNavigate }: AdminPageProps) {
           </div>
         )}
       </div>
+
+      {/* 放映厅总控：一次操作影响整个放映厅（所有观众端 ~10s 内自动跟随） */}
+      <section className="rounded-2xl border border-indigo-500/30 bg-indigo-500/[0.07] p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="flex items-center gap-2 text-sm font-semibold text-white">
+            <Radio className="h-4 w-4 text-indigo-400" />
+            放映厅总控（全场生效）
+          </h2>
+          <span className="font-mono text-[11px] text-indigo-300">
+            {selectedChannel ? `#${selectedChannel.id} · ${selectedChannel.name}` : `#${selectedChannelId}`}
+          </span>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 text-xs text-zinc-300">
+          <span
+            className={`rounded-full border px-2 py-0.5 text-[11px] font-medium ${
+              selectedChannel?.live
+                ? 'border-rose-500/30 bg-rose-500/15 text-rose-300'
+                : 'border-zinc-700 bg-zinc-800 text-zinc-400'
+            }`}
+          >
+            {selectedChannel?.live ? '直播中' : '未开播'}
+          </span>
+          <span>当前源：{sourceLabel[selectedChannel?.sourceType || 'idle'] || selectedChannel?.sourceType}</span>
+          {selectedChannel?.currentAssetId && (
+            <span className="text-zinc-400">· 影片：{assetName(selectedChannel.currentAssetId)}</span>
+          )}
+          <span className="text-zinc-500">· 观众端约 10 秒内自动跟随，无需刷新</span>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={!selectedChannel?.live}
+            onClick={() => void handleStopChannel(selectedChannelId)}
+            className="flex items-center gap-1.5 rounded-xl bg-rose-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-rose-500 disabled:cursor-not-allowed disabled:opacity-40 cursor-pointer"
+          >
+            <Square className="h-3.5 w-3.5 fill-current" />
+            停止整个放映厅播放
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleStartRTMP()}
+            className="flex items-center gap-1.5 rounded-xl border border-zinc-700 bg-zinc-900 px-3.5 py-2 text-xs text-zinc-200 hover:bg-zinc-800 cursor-pointer"
+          >
+            <Server className="h-3.5 w-3.5" />
+            切换为 RTMP 直播源
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleStartSRT()}
+            className="flex items-center gap-1.5 rounded-xl border border-zinc-700 bg-zinc-900 px-3.5 py-2 text-xs text-zinc-200 hover:bg-zinc-800 cursor-pointer"
+          >
+            <Link2 className="h-3.5 w-3.5" />
+            切换为 SRT 直播源
+          </button>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-xs text-zinc-400">切换视频源：</span>
+          <select
+            value={switchAssetId}
+            onChange={(e) => setSwitchAssetId(e.target.value)}
+            className="min-w-[220px] flex-1 rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-white focus:border-indigo-500 focus:outline-none"
+          >
+            {assets.length === 0 && <option value="">暂无已上传影片</option>}
+            {assets.map((a) => (
+              <option key={a.id} value={a.id}>
+                {a.originalName} ({formatBytes(a.size)})
+              </option>
+            ))}
+          </select>
+          <button
+            type="button"
+            disabled={!switchAssetId}
+            onClick={() => void handleStartVOD(switchAssetId)}
+            className="flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-40 cursor-pointer"
+          >
+            <Play className="h-3.5 w-3.5" />
+            播放该影片（切换全场）
+          </button>
+        </div>
+      </section>
 
       {/* Main Two-Column Admin Grid */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">

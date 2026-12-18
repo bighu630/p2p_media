@@ -305,16 +305,25 @@ func (s *Store) MergeRemoteChannel(ch *Channel) bool {
 	if ch == nil || ch.ID == "" {
 		return false
 	}
+	// A node is authoritative for the channels it originates: ignore anything the
+	// mesh echoes back about our own channel (otherwise an edge holding the live
+	// copy resurrects a room that the admin just stopped).
+	if ch.OriginNodeID == s.nodeID {
+		return false
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	existing, ok := s.channels[ch.ID]
 	if ok {
-		// Never let an idle copy mask a channel that is live on its origin.
-		if existing.Live && !ch.Live {
+		if existing.OriginNodeID != ch.OriginNodeID && !ch.Live {
+			// Only the channel's origin node may take its room offline.
 			return false
 		}
-		if existing.UpdatedAt >= ch.UpdatedAt && ch.Live == existing.Live {
+		if ch.UpdatedAt < existing.UpdatedAt {
+			return false // stale gossip overtaken by newer state
+		}
+		if ch.UpdatedAt == existing.UpdatedAt && ch.Live == existing.Live && ch.StartedAt == existing.StartedAt {
 			return false
 		}
 	}
@@ -322,6 +331,10 @@ func (s *Store) MergeRemoteChannel(ch *Channel) bool {
 	// The origin restarted its broadcast (fresh StartedAt): cached segments are
 	// from the previous run and their filenames will be reused, so drop them.
 	if ok && ch.Live && existing.StartedAt != ch.StartedAt {
+		s.clearChannelSegmentsLocked(ch.ID)
+	}
+	// The origin stopped the room: drop the mirrored stream as well.
+	if ok && !ch.Live && existing.Live {
 		s.clearChannelSegmentsLocked(ch.ID)
 	}
 	// Never overwrite our local stream key with an empty key from gossip
