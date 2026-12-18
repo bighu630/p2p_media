@@ -3,7 +3,8 @@ import type { ChatMessage, ClientToRoomMessage, Env, PeerAttachment } from './ty
 
 const MAX_MESH_SUGGESTIONS = 6;
 const MAX_CHAT_HISTORY = 50;
-const MAX_TRACKED_SEGMENTS = 64;
+const MAX_STORED_DANMAKU = 5000;
+const MAX_TRACKED_SEGMENTS = 256;
 
 interface PeerStats {
   p2pBytes: number;
@@ -13,12 +14,170 @@ interface PeerStats {
   updatedAt: number;
 }
 
+interface DanmakuRow {
+  [key: string]: SqlStorageValue;
+  id: string;
+  epoch: number;
+  media_time_sec: number | null;
+  peer_id: string;
+  nickname: string;
+  text: string;
+  danmaku: number;
+  timestamp: number;
+}
+
 export class RoomDO extends DurableObject<Env> {
   // In-memory swarm index per room (rebuilt quickly as active peers announce)
   private segmentHolders = new Map<string, Set<string>>();
   private segmentOrder: string[] = [];
-  private chatHistory: ChatMessage[] = [];
   private peerStats = new Map<string, PeerStats>();
+  private schemaReady = false;
+
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    this.ensureSchema();
+  }
+
+  private ensureSchema(): void {
+    if (this.schemaReady) return;
+    this.ctx.storage.sql.exec(`
+      CREATE TABLE IF NOT EXISTS danmaku_messages (
+        id TEXT PRIMARY KEY,
+        epoch INTEGER NOT NULL DEFAULT 0,
+        media_time_sec REAL,
+        peer_id TEXT NOT NULL,
+        nickname TEXT NOT NULL,
+        text TEXT NOT NULL,
+        danmaku INTEGER NOT NULL DEFAULT 1,
+        timestamp INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_danmaku_epoch_media
+        ON danmaku_messages (epoch, media_time_sec);
+      CREATE INDEX IF NOT EXISTS idx_danmaku_ts
+        ON danmaku_messages (timestamp);
+    `);
+    this.schemaReady = true;
+  }
+
+  private rowToChatMessage(row: DanmakuRow): ChatMessage {
+    const msg: ChatMessage = {
+      id: row.id,
+      peerId: row.peer_id,
+      nickname: row.nickname,
+      text: row.text,
+      danmaku: row.danmaku !== 0,
+      timestamp: row.timestamp,
+    };
+    if (row.epoch > 0) {
+      msg.epoch = row.epoch;
+    }
+    if (row.media_time_sec !== null && Number.isFinite(row.media_time_sec)) {
+      msg.mediaTimeSec = row.media_time_sec;
+    }
+    return msg;
+  }
+
+  private getRecentChat(limit = MAX_CHAT_HISTORY): ChatMessage[] {
+    this.ensureSchema();
+    const rows = this.ctx.storage.sql
+      .exec<DanmakuRow>(
+        `SELECT id, epoch, media_time_sec, peer_id, nickname, text, danmaku, timestamp
+         FROM danmaku_messages
+         ORDER BY timestamp DESC
+         LIMIT ?`,
+        limit
+      )
+      .toArray();
+    rows.reverse();
+    return rows.map((r) => this.rowToChatMessage(r));
+  }
+
+  private getTimelineDanmaku(epoch?: number, fromSec?: number, toSec?: number): ChatMessage[] {
+    this.ensureSchema();
+    const hasEpoch = typeof epoch === 'number' && Number.isFinite(epoch) && epoch > 0;
+    const from = typeof fromSec === 'number' && Number.isFinite(fromSec) ? fromSec : 0;
+    const hasTo = typeof toSec === 'number' && Number.isFinite(toSec) && toSec >= from;
+
+    let rows: DanmakuRow[];
+    if (hasEpoch && hasTo) {
+      rows = this.ctx.storage.sql
+        .exec<DanmakuRow>(
+          `SELECT id, epoch, media_time_sec, peer_id, nickname, text, danmaku, timestamp
+           FROM danmaku_messages
+           WHERE danmaku = 1 AND media_time_sec IS NOT NULL AND epoch = ?
+             AND media_time_sec >= ? AND media_time_sec <= ?
+           ORDER BY media_time_sec ASC, timestamp ASC
+           LIMIT 2000`,
+          epoch,
+          from,
+          toSec
+        )
+        .toArray();
+    } else if (hasEpoch) {
+      rows = this.ctx.storage.sql
+        .exec<DanmakuRow>(
+          `SELECT id, epoch, media_time_sec, peer_id, nickname, text, danmaku, timestamp
+           FROM danmaku_messages
+           WHERE danmaku = 1 AND media_time_sec IS NOT NULL AND epoch = ?
+             AND media_time_sec >= ?
+           ORDER BY media_time_sec ASC, timestamp ASC
+           LIMIT 2000`,
+          epoch,
+          from
+        )
+        .toArray();
+    } else {
+      rows = this.ctx.storage.sql
+        .exec<DanmakuRow>(
+          `SELECT id, epoch, media_time_sec, peer_id, nickname, text, danmaku, timestamp
+           FROM danmaku_messages
+           WHERE danmaku = 1 AND media_time_sec IS NOT NULL AND media_time_sec >= ?
+           ORDER BY media_time_sec ASC, timestamp ASC
+           LIMIT 2000`,
+          from
+        )
+        .toArray();
+    }
+    return rows.map((r) => this.rowToChatMessage(r));
+  }
+
+  private saveMessage(msg: ChatMessage): void {
+    this.ensureSchema();
+    const epoch = typeof msg.epoch === 'number' && Number.isFinite(msg.epoch) ? Math.floor(msg.epoch) : 0;
+    const mediaTime =
+      typeof msg.mediaTimeSec === 'number' && Number.isFinite(msg.mediaTimeSec) && msg.mediaTimeSec >= 0
+        ? Math.round(msg.mediaTimeSec * 10) / 10
+        : null;
+
+    this.ctx.storage.sql.exec(
+      `INSERT OR REPLACE INTO danmaku_messages
+       (id, epoch, media_time_sec, peer_id, nickname, text, danmaku, timestamp)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      msg.id,
+      epoch,
+      mediaTime,
+      msg.peerId,
+      msg.nickname,
+      msg.text,
+      msg.danmaku ? 1 : 0,
+      msg.timestamp
+    );
+
+    // Keep table size bounded
+    const countRow = this.ctx.storage.sql
+      .exec<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM danmaku_messages`)
+      .one();
+    if (countRow && countRow.cnt > MAX_STORED_DANMAKU) {
+      const excess = countRow.cnt - MAX_STORED_DANMAKU;
+      this.ctx.storage.sql.exec(
+        `DELETE FROM danmaku_messages
+         WHERE id IN (
+           SELECT id FROM danmaku_messages ORDER BY timestamp ASC LIMIT ?
+         )`,
+        excess
+      );
+    }
+  }
 
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
@@ -62,7 +221,7 @@ export class RoomDO extends DurableObject<Env> {
         nickname,
         viewerCount: allPeers.length,
         suggestedPeers: suggested,
-        recentChat: this.chatHistory,
+        recentChat: this.getRecentChat(),
         swarmHave,
         roomStats: this.aggregateRoomStats(allPeers.length),
       });
@@ -83,6 +242,22 @@ export class RoomDO extends DurableObject<Env> {
     if (url.pathname.endsWith('/stats')) {
       const peers = this.getActivePeers();
       return Response.json(this.aggregateRoomStats(peers.length));
+    }
+
+    if (url.pathname.endsWith('/danmaku')) {
+      const epochParam = Number(url.searchParams.get('epoch') || '0');
+      const fromParam = url.searchParams.has('from') ? Number(url.searchParams.get('from')) : undefined;
+      const toParam = url.searchParams.has('to') ? Number(url.searchParams.get('to')) : undefined;
+      const messages = this.getTimelineDanmaku(
+        Number.isFinite(epochParam) && epochParam > 0 ? epochParam : undefined,
+        fromParam,
+        toParam
+      );
+      return Response.json({
+        epoch: epochParam > 0 ? epochParam : 0,
+        count: messages.length,
+        messages,
+      });
     }
 
     return new Response('Expected WebSocket upgrade', { status: 426 });
@@ -156,11 +331,28 @@ export class RoomDO extends DurableObject<Env> {
           danmaku: msg.danmaku !== false,
           timestamp: Date.now(),
         };
-        this.chatHistory.push(chatMsg);
-        if (this.chatHistory.length > MAX_CHAT_HISTORY) {
-          this.chatHistory.shift();
+        if (typeof msg.epoch === 'number' && Number.isFinite(msg.epoch) && msg.epoch > 0) {
+          chatMsg.epoch = Math.floor(msg.epoch);
         }
+        if (
+          typeof msg.mediaTimeSec === 'number' &&
+          Number.isFinite(msg.mediaTimeSec) &&
+          msg.mediaTimeSec >= 0
+        ) {
+          chatMsg.mediaTimeSec = Math.round(msg.mediaTimeSec * 10) / 10;
+        }
+        this.saveMessage(chatMsg);
         this.broadcast({ type: 'chat', message: chatMsg });
+        break;
+      }
+
+      case 'get_timeline_danmaku': {
+        const messages = this.getTimelineDanmaku(msg.epoch, msg.fromSec, msg.toSec);
+        this.safeSend(ws, {
+          type: 'timeline_danmaku',
+          epoch: msg.epoch || 0,
+          messages,
+        });
         break;
       }
 

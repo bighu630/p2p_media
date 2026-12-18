@@ -41,7 +41,7 @@ export interface P2PEngineCallbacks {
 
 export class P2PEngine {
   readonly peerId: string;
-  readonly cache = new SegmentCache(64 * 1024 * 1024);
+  readonly cache = new SegmentCache(192 * 1024 * 1024);
 
   private nickname: string;
   private ws: WebSocket | null = null;
@@ -52,9 +52,11 @@ export class P2PEngine {
   private peers = new Map<string, PeerConn>();
   private peerHave = new Map<string, Set<string>>(); // segmentId -> Set<peerId>
   private pending = new Map<number, PendingTransfer>();
+  private inflightFetches = new Map<string, Promise<ArrayBuffer | null>>();
   private nextReqId = 1;
 
   private signalingConnected = false;
+  private signalingEndpoint = '';
   private viewerCount = 1;
   private p2pDownloadedBytes = 0;
   private httpDownloadedBytes = 0;
@@ -137,10 +139,38 @@ export class P2PEngine {
     }
   }
 
-  sendChat(text: string, danmaku = true): void {
+  sendChat(text: string, danmaku = true, epoch?: number, mediaTimeSec?: number): void {
     const clean = text.trim();
     if (!clean || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
-    this.ws.send(JSON.stringify({ type: 'chat', text: clean, danmaku }));
+    const payload: Record<string, unknown> = { type: 'chat', text: clean, danmaku };
+    if (typeof epoch === 'number' && Number.isFinite(epoch) && epoch > 0) {
+      payload.epoch = Math.floor(epoch);
+    }
+    if (typeof mediaTimeSec === 'number' && Number.isFinite(mediaTimeSec) && mediaTimeSec >= 0) {
+      payload.mediaTimeSec = Math.round(mediaTimeSec * 10) / 10;
+    }
+    this.ws.send(JSON.stringify(payload));
+  }
+
+  getCachedSegment(segmentId: string): ArrayBuffer | undefined {
+    return this.cache.get(segmentId);
+  }
+
+  dedupFetch(
+    segmentId: string,
+    fetcher: () => Promise<ArrayBuffer | null>
+  ): Promise<ArrayBuffer | null> {
+    const cached = this.cache.get(segmentId);
+    if (cached) return Promise.resolve(cached);
+
+    const existing = this.inflightFetches.get(segmentId);
+    if (existing) return existing;
+
+    const promise = fetcher().finally(() => {
+      this.inflightFetches.delete(segmentId);
+    });
+    this.inflightFetches.set(segmentId, promise);
+    return promise;
   }
 
   recordHttpDownload(segmentId: string, data: ArrayBuffer): void {
@@ -180,11 +210,6 @@ export class P2PEngine {
   }
 
   async fetchSegmentFromPeers(segmentId: string, timeoutMs = 2200): Promise<ArrayBuffer | null> {
-    const cached = this.cache.get(segmentId);
-    if (cached) {
-      return cached;
-    }
-
     const holders = this.peerHave.get(segmentId);
     if (!holders || holders.size === 0) {
       return null;
@@ -255,6 +280,7 @@ export class P2PEngine {
   private connectSignaling(): void {
     if (this.destroyed) return;
     const { signalingUrl } = getEndpointConfig();
+    this.signalingEndpoint = `${toWebSocketUrl(signalingUrl)}/ws/room/${encodeURIComponent(this.channelId)}`;
     const wsUrl = `${toWebSocketUrl(signalingUrl)}/ws/room/${encodeURIComponent(
       this.channelId
     )}?peerId=${encodeURIComponent(this.peerId)}&nickname=${encodeURIComponent(this.nickname)}`;
@@ -680,6 +706,7 @@ export class P2PEngine {
     return {
       peerId: this.peerId,
       signalingConnected: this.signalingConnected,
+      signalingEndpoint: this.signalingEndpoint,
       viewerCount: this.viewerCount,
       connectedPeers: Array.from(this.peers.values()).map((p) => ({
         peerId: p.peerId,

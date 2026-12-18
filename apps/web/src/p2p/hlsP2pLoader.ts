@@ -127,6 +127,7 @@ export function createHlsP2PLoader(opts: P2PLoaderOptions) {
         const winner = await firstSuccess(attempts);
         ctrl.abort();
         if (this.aborted) return;
+        opts.engine.setActiveEdgeNode(winner.edge);
         const now = performance.now();
         this.stats.loading = { start: now - 10, first: now - 5, end: now };
         this.stats.loaded = winner.text.length;
@@ -148,67 +149,85 @@ export function createHlsP2PLoader(opts: P2PLoaderOptions) {
       const startTime = performance.now();
       const filename = extractSegmentFilename(context.url);
 
-      // 1. Try local cache & Browser-to-Browser WebRTC DataChannel P2P swarm first!
-      try {
-        const p2pData = await opts.engine.fetchSegmentFromPeers(filename, 2200);
-        if (this.aborted) return;
-        if (p2pData && p2pData.byteLength > 0) {
-          const endTime = performance.now();
-          opts.engine.recordP2PDownload(filename, p2pData);
-          this.stats.loading = { start: startTime, first: endTime, end: endTime };
-          this.stats.loaded = p2pData.byteLength;
-          this.stats.total = p2pData.byteLength;
-          callbacks.onSuccess({ url: context.url, data: p2pData }, this.stats, context, null);
-          return;
-        }
-      } catch {
-        // Fall through to HTTP backend edge nodes
+      // 0. Instant hit from local LRU segment cache (populated by prefetcher or prior loads)
+      const cached = opts.engine.getCachedSegment(filename);
+      if (cached && cached.byteLength > 0) {
+        const endTime = performance.now();
+        this.stats.loading = { start: startTime, first: endTime, end: endTime };
+        this.stats.loaded = cached.byteLength;
+        this.stats.total = cached.byteLength;
+        callbacks.onSuccess({ url: context.url, data: cached }, this.stats, context, null);
+        return;
       }
+
+      const fragSn = (context as unknown as { frag?: { sn?: number } }).frag?.sn;
+      const seq = typeof fragSn === 'number' && Number.isFinite(fragSn) ? fragSn : this.segmentCounter++;
+
+      const fetched = await opts.engine.dedupFetch(filename, async () => {
+        if (this.aborted) return null;
+
+        // 1. Try Browser-to-Browser WebRTC DataChannel P2P swarm first!
+        try {
+          const p2pData = await opts.engine.fetchSegmentFromPeers(filename, 2200);
+          if (this.aborted) return null;
+          if (p2pData && p2pData.byteLength > 0) {
+            opts.engine.recordP2PDownload(filename, p2pData);
+            return p2pData;
+          }
+        } catch {
+          // Fall through to HTTP backend edge nodes
+        }
+
+        if (this.aborted) return null;
+
+        // 2. Pull from every distributed backend node at once: the primary (round-robin
+        // per segment so load spreads across nodes) starts immediately, other nodes are
+        // hedged in parallel and whichever response lands first wins.
+        const candidates = this.orderedEdges();
+        const count = candidates.length;
+        const offset = count > 1 ? Math.abs(seq) % count : 0;
+        const rotated = [...candidates.slice(offset), ...candidates.slice(0, offset)];
+
+        const ctrl = new AbortController();
+        this.abortController = ctrl;
+
+        const tryEdge = async (edge: string) => {
+          const targetUrl = rewriteToEdge(context.url, edge);
+          const resp = await fetch(targetUrl, { signal: ctrl.signal });
+          if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+          const buf = await resp.arrayBuffer();
+          if (!buf.byteLength) throw new Error('empty segment');
+          return { edge, targetUrl, resp, buf };
+        };
+
+        const attempts = rotated.map(async (edge, i) => {
+          if (i > 0) await delay(HEDGE_DELAY_MS * i);
+          if (this.aborted || ctrl.signal.aborted) throw new Error('aborted');
+          return tryEdge(edge);
+        });
+
+        try {
+          const winner = await firstSuccess(attempts);
+          ctrl.abort(); // cancel slower hedged requests
+          if (this.aborted) return null;
+
+          opts.engine.setActiveEdgeNode(winner.edge);
+          opts.engine.recordHttpDownload(filename, winner.buf);
+          return winner.buf;
+        } catch {
+          return null;
+        }
+      });
 
       if (this.aborted) return;
 
-      // 2. Pull from every distributed backend node at once: the primary (round-robin
-      // per segment so load spreads across nodes) starts immediately, other nodes are
-      // hedged in parallel and whichever response lands first wins.
-      const candidates = this.orderedEdges();
-      const count = candidates.length;
-      const fragSn = (context as unknown as { frag?: { sn?: number } }).frag?.sn;
-      const seq = typeof fragSn === 'number' && Number.isFinite(fragSn) ? fragSn : this.segmentCounter++;
-      const offset = count > 1 ? Math.abs(seq) % count : 0;
-      const rotated = [...candidates.slice(offset), ...candidates.slice(0, offset)];
-
-      const ctrl = new AbortController();
-      this.abortController = ctrl;
-
-      const tryEdge = async (edge: string) => {
-        const targetUrl = rewriteToEdge(context.url, edge);
-        const resp = await fetch(targetUrl, { signal: ctrl.signal });
-        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-        const buf = await resp.arrayBuffer();
-        if (!buf.byteLength) throw new Error('empty segment');
-        return { edge, targetUrl, resp, buf };
-      };
-
-      const attempts = rotated.map(async (edge, i) => {
-        if (i > 0) await delay(HEDGE_DELAY_MS * i);
-        if (this.aborted || ctrl.signal.aborted) throw new Error('aborted');
-        return tryEdge(edge);
-      });
-
-      try {
-        const winner = await firstSuccess(attempts);
-        ctrl.abort(); // cancel slower hedged requests
-        if (this.aborted) return;
-
-        opts.engine.recordHttpDownload(filename, winner.buf);
+      if (fetched && fetched.byteLength > 0) {
         const endTime = performance.now();
         this.stats.loading = { start: startTime, first: endTime, end: endTime };
-        this.stats.loaded = winner.buf.byteLength;
-        this.stats.total = winner.buf.byteLength;
-        callbacks.onSuccess({ url: winner.targetUrl, data: winner.buf }, this.stats, context, winner.resp);
+        this.stats.loaded = fetched.byteLength;
+        this.stats.total = fetched.byteLength;
+        callbacks.onSuccess({ url: context.url, data: fetched }, this.stats, context, null);
         return;
-      } catch {
-        if (this.aborted) return;
       }
 
       callbacks.onError({ code: 503, text: 'All distributed backend edge nodes failed' }, context, null, this.stats);

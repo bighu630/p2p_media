@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { ArrowLeft, Copy, Check } from 'lucide-react';
 import { discoverCluster } from '../lib/api';
 import { getEndpointConfig } from '../config';
@@ -21,6 +21,8 @@ export function WatchPage({ channelId, onNavigate }: WatchPageProps) {
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
   const [latestDanmaku, setLatestDanmaku] = useState<ChatMessage | null>(null);
   const [copied, setCopied] = useState(false);
+
+  const currentMediaTimeRef = useRef<number | undefined>(undefined);
 
   const [nickname, setNickname] = useState(() => {
     try {
@@ -129,10 +131,15 @@ export function WatchPage({ channelId, onNavigate }: WatchPageProps) {
         <div className="space-y-4 lg:col-span-8">
           <VideoPlayer
             channelId={channelId}
+            channelEpoch={channel?.startedAt}
+            segmentDuration={channel?.segmentDuration}
             edgeNodes={edgeNodes}
             p2pEngine={engine}
             incomingDanmaku={latestDanmaku}
             isLive={Boolean(channel?.live)}
+            onMediaTimeChange={(sec) => {
+              currentMediaTimeRef.current = sec;
+            }}
           />
           <P2PStatsPanel stats={p2pStats} />
         </div>
@@ -143,7 +150,9 @@ export function WatchPage({ channelId, onNavigate }: WatchPageProps) {
             viewerCount={p2pStats?.viewerCount ?? 1}
             nickname={nickname}
             onNicknameChange={handleNicknameChange}
-            onSend={(text, danmaku) => engine?.sendChat(text, danmaku)}
+            onSend={(text, danmaku) =>
+              engine?.sendChat(text, danmaku, channel?.startedAt, currentMediaTimeRef.current)
+            }
           />
         </div>
       </div>

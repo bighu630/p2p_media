@@ -140,3 +140,95 @@ func TestThreeNodeBackendP2PMeshReplication(t *testing.T) {
 		t.Fatalf("unexpected playlist from edge-c (%d): %s", plResp.StatusCode, string(plBody))
 	}
 }
+
+func TestDVRRetentionAndEdgeFromStartPlayback(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Live sliding window test (configure 6s window for fast unit test)
+	origin := startTestNode(t, "origin-dvr", "origin", false, nil)
+	origin.store.SetLiveWindowSec(6.0) // limit = 6 + 10 = 16s -> keeps ~8 segments of 2s
+
+	// Push 12 live segments (24 seconds)
+	for i := 0; i < 12; i++ {
+		name := "seg_00000" + string(rune('0'+i)) + ".ts"
+		if i >= 10 {
+			name = "seg_0000" + string(rune('0'+i/10)) + string(rune('0'+i%10)) + ".ts"
+		}
+		origin.store.PutSegment(&media.Segment{
+			ChannelID: "cinema-1",
+			Filename:  name,
+			Seq:       int64(i),
+			Duration:  2.0,
+			Data:      bytes.Repeat([]byte{byte(i)}, 1024),
+		})
+	}
+	liveList, ok := origin.store.GetChannelSegments("cinema-1")
+	if !ok {
+		t.Fatalf("expected live segment list")
+	}
+	if liveList.TotalSegments >= 12 {
+		t.Fatalf("expected live sliding window to evict oldest segments, got %d", liveList.TotalSegments)
+	}
+	if liveList.Segments[0].Seq == 0 {
+		t.Fatalf("expected seg 0 to be evicted from live window")
+	}
+
+	// 2. VOD full retention + RAM LRU disk fallback + late-joining Edge node P2P DVR fetch
+	vodOrigin := startTestNode(t, "origin-vod", "origin", false, nil)
+	ch, _ := vodOrigin.store.GetChannel("cinema-1")
+	ch.SourceType = media.SourceVODLive
+	ch.Live = true
+	ch.StartedAt = time.Now().UnixMilli()
+	vodOrigin.store.PutChannel(ch)
+
+	// Push 5 VOD segments starting at seq 0
+	for i := 0; i < 5; i++ {
+		name := "seg_00000" + string(rune('0'+i)) + ".ts"
+		vodOrigin.store.PutSegment(&media.Segment{
+			ChannelID: "cinema-1",
+			Filename:  name,
+			Seq:       int64(i),
+			Duration:  2.0,
+			Data:      bytes.Repeat([]byte{byte(0xA0 + i)}, 2048),
+		})
+	}
+
+	// Late-joining Edge node connects AFTER segments 0..4 were already created
+	lateEdge := startTestNode(t, "edge-late", "edge", false, []string{vodOrigin.ts.URL})
+	if err := lateEdge.mesh.DialPeer(ctx, vodOrigin.ts.URL); err != nil {
+		t.Fatalf("lateEdge dial vodOrigin failed: %v", err)
+	}
+
+	// Request resource list from lateEdge -> pulls full VOD segment list via P2P
+	res, err := http.Get(lateEdge.ts.URL + "/api/v1/channels/cinema-1/segments")
+	if err != nil {
+		t.Fatalf("GET segments list failed: %v", err)
+	}
+	body, _ := io.ReadAll(res.Body)
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK || !bytes.Contains(body, []byte("seg_000000.ts")) || !bytes.Contains(body, []byte("seg_000004.ts")) {
+		t.Fatalf("unexpected segment list (%d): %s", res.StatusCode, string(body))
+	}
+
+	// Request DVR playlist from lateEdge -> includes seg_000000.ts through seg_000004.ts
+	dvrRes, err := http.Get(lateEdge.ts.URL + "/hls/cinema-1/dvr.m3u8")
+	if err != nil {
+		t.Fatalf("GET dvr.m3u8 failed: %v", err)
+	}
+	dvrBody, _ := io.ReadAll(dvrRes.Body)
+	dvrRes.Body.Close()
+	if dvrRes.StatusCode != http.StatusOK || !bytes.Contains(dvrBody, []byte("seg_000000.ts")) {
+		t.Fatalf("unexpected dvr playlist (%d): %s", dvrRes.StatusCode, string(dvrBody))
+	}
+
+	// Viewer fetches historical seg_000000.ts from lateEdge -> transparent P2P fetch from vodOrigin!
+	segRes, err := http.Get(lateEdge.ts.URL + "/hls/cinema-1/seg_000000.ts")
+	if err != nil {
+		t.Fatalf("GET seg_000000.ts failed: %v", err)
+	}
+	segBytes, _ := io.ReadAll(segRes.Body)
+	segRes.Body.Close()
+	if segRes.StatusCode != http.StatusOK || !bytes.Equal(segBytes, bytes.Repeat([]byte{0xA0}, 2048)) {
+		t.Fatalf("unexpected historical segment from lateEdge (status=%d len=%d)", segRes.StatusCode, len(segBytes))
+	}
+}

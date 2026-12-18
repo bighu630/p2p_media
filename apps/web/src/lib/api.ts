@@ -1,5 +1,5 @@
 import { getEndpointConfig } from '../config';
-import type { BackendNode, Channel, IngestJob, NodeStats, VideoAsset } from '../types';
+import type { BackendNode, Channel, ChannelSegmentsResponse, ChatMessage, IngestJob, NodeStats, VideoAsset } from '../types';
 
 export interface ChannelsDiscoveryResult {
   channels: Channel[];
@@ -235,4 +235,64 @@ export function formatBytes(bytes: number): string {
     idx++;
   }
   return `${val >= 100 ? val.toFixed(0) : val >= 10 ? val.toFixed(1) : val.toFixed(2)} ${units[idx]}`;
+}
+
+export async function fetchChannelSegments(
+  edgeNodes: string[],
+  channelId: string
+): Promise<ChannelSegmentsResponse | null> {
+  const nodes = Array.from(new Set(edgeNodes.filter(Boolean)));
+  if (nodes.length === 0) return null;
+
+  const settled = await Promise.allSettled(
+    nodes.map(async (edge) => {
+      const base = edge.replace(/\/+$/, '');
+      const resp = await fetch(
+        `${base}/api/v1/channels/${encodeURIComponent(channelId)}/segments`,
+        { cache: 'no-store', signal: AbortSignal.timeout(5000) }
+      );
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      return (await resp.json()) as ChannelSegmentsResponse;
+    })
+  );
+
+  let best: ChannelSegmentsResponse | null = null;
+  for (const res of settled) {
+    if (res.status === 'fulfilled' && res.value && res.value.segments?.length > 0) {
+      if (!best || res.value.segments.length > best.segments.length) {
+        best = res.value;
+      }
+    }
+  }
+  return best;
+}
+
+export async function fetchTimelineDanmaku(
+  channelId: string,
+  epoch?: number
+): Promise<ChatMessage[]> {
+  const { signalingUrl } = getEndpointConfig();
+  const qs = epoch && epoch > 0 ? `?epoch=${encodeURIComponent(String(epoch))}` : '';
+  try {
+    const resp = await fetch(
+      `${signalingUrl}/api/rooms/${encodeURIComponent(channelId)}/danmaku${qs}`,
+      { cache: 'no-store', signal: AbortSignal.timeout(5000) }
+    );
+    if (!resp.ok) return [];
+    const data = (await resp.json()) as { messages?: ChatMessage[] };
+    return data.messages ?? [];
+  } catch {
+    return [];
+  }
+}
+
+export function formatMediaTime(sec: number): string {
+  if (!Number.isFinite(sec) || sec < 0) return '00:00';
+  const total = Math.floor(sec);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  const mm = String(m).padStart(2, '0');
+  const ss = String(s).padStart(2, '0');
+  return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
 }

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { Send, Users } from 'lucide-react';
+import { formatMediaTime } from '../lib/api';
 import type { ChatMessage } from '../types';
 
 interface ChatPanelProps {
@@ -96,7 +97,7 @@ export function ChatPanel({
         )}
       </div>
 
-      {/* Messages */}
+      {/* Messages (strictly append-only at bottom, never sorted by media time) */}
       <div ref={listRef} className="flex-1 space-y-2.5 overflow-y-auto p-4 text-sm">
         {messages.length === 0 ? (
           <div className="py-12 text-center text-xs text-zinc-500">
@@ -105,9 +106,16 @@ export function ChatPanel({
         ) : (
           messages.map((m) => (
             <div key={m.id} className="rounded-xl bg-zinc-950/60 px-3 py-2 border border-zinc-800/60">
-              <div className="flex items-center justify-between text-[11px]">
-                <span className="font-semibold text-indigo-300">{m.nickname}</span>
-                <span className="text-zinc-500">
+              <div className="flex items-center justify-between gap-2 text-[11px]">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <span className="truncate font-semibold text-indigo-300">{m.nickname}</span>
+                  {typeof m.mediaTimeSec === 'number' && (
+                    <span className="shrink-0 rounded bg-zinc-800/90 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
+                      @{formatMediaTime(m.mediaTimeSec)}
+                    </span>
+                  )}
+                </div>
+                <span className="shrink-0 text-zinc-500">
                   {new Date(m.timestamp).toLocaleTimeString([], {
                     hour: '2-digit',
                     minute: '2-digit',
@@ -144,7 +152,7 @@ export function ChatPanel({
             onChange={(e) => setAsDanmaku(e.target.checked)}
             className="rounded border-zinc-700 bg-zinc-950 accent-indigo-500"
           />
-          同时作为屏幕弹幕飘过
+          同时作为屏幕弹幕飘过（自动打上当前画面时间标签）
         </label>
       </form>
     </div>

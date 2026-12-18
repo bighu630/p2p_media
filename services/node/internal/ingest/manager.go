@@ -462,6 +462,7 @@ func (m *Manager) watchHLSDir(ctx context.Context, channelID, workDir string) {
 
 			sort.Strings(newFiles)
 			ch, _ := m.store.GetChannel(channelID)
+			durations := parsePlaylistDurations(lastPlaylist)
 
 			for _, name := range newFiles {
 				data, err := os.ReadFile(filepath.Join(workDir, name))
@@ -469,11 +470,15 @@ func (m *Manager) watchHLSDir(ctx context.Context, channelID, workDir string) {
 					continue
 				}
 				seq := parseSeq(name, 0)
+				dur := durations[name]
+				if dur <= 0 {
+					dur = 2.0
+				}
 				seg := &media.Segment{
 					ChannelID:    channelID,
 					Filename:     name,
 					Seq:          seq,
-					Duration:     2.0,
+					Duration:     dur,
 					Data:         data,
 					CreatedAt:    time.Now().UnixMilli(),
 					OriginNodeID: m.cfg.NodeID,
@@ -493,4 +498,31 @@ func parseSeq(filename string, fallback int64) int64 {
 		}
 	}
 	return fallback
+}
+
+func parsePlaylistDurations(playlist string) map[string]float64 {
+	out := make(map[string]float64)
+	if playlist == "" {
+		return out
+	}
+	lines := strings.Split(playlist, "\n")
+	var pendingDur float64
+	for _, raw := range lines {
+		line := strings.TrimSpace(raw)
+		if strings.HasPrefix(line, "#EXTINF:") {
+			rest := strings.TrimPrefix(line, "#EXTINF:")
+			if idx := strings.Index(rest, ","); idx >= 0 {
+				rest = rest[:idx]
+			}
+			if d, err := strconv.ParseFloat(strings.TrimSpace(rest), 64); err == nil && d > 0 {
+				pendingDur = d
+			}
+		} else if line != "" && !strings.HasPrefix(line, "#") {
+			if pendingDur > 0 {
+				out[filepath.Base(line)] = pendingDur
+				pendingDur = 0
+			}
+		}
+	}
+	return out
 }

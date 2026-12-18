@@ -1,4 +1,4 @@
-import { ArrowDownToLine, ArrowUpFromLine, Network, Server, Share2, Users } from 'lucide-react';
+import { ArrowDownToLine, ArrowUpFromLine, Link2, Network, Server, Share2, Users } from 'lucide-react';
 import type { LocalP2PStats } from '../types';
 import { formatBytes } from '../lib/api';
 
@@ -36,6 +36,35 @@ export function P2PStatsPanel({ stats }: P2PStatsPanelProps) {
           </span>
         </div>
         <span className="font-mono text-[11px] text-zinc-400">PeerID: {stats.peerId}</span>
+      </div>
+
+      {/* Connected Endpoints Strip */}
+      <div className="grid grid-cols-1 gap-2 rounded-xl border border-zinc-800/90 bg-zinc-950/60 p-3 text-[11px] sm:grid-cols-2">
+        <div className="flex items-center gap-2 min-w-0">
+          <span
+            className={`h-2 w-2 shrink-0 rounded-full ${
+              stats.signalingConnected ? 'bg-emerald-400' : 'bg-amber-400 animate-pulse'
+            }`}
+          />
+          <Link2 className="h-3.5 w-3.5 shrink-0 text-zinc-500" />
+          <span className="shrink-0 text-zinc-400">信令端点:</span>
+          <span className="truncate font-mono text-zinc-200" title={stats.signalingEndpoint}>
+            {stats.signalingEndpoint || '—'}
+          </span>
+        </div>
+
+        <div className="flex items-center gap-2 min-w-0">
+          <span
+            className={`h-2 w-2 shrink-0 rounded-full ${
+              stats.activeEdgeNode ? 'bg-indigo-400' : 'bg-zinc-600'
+            }`}
+          />
+          <Server className="h-3.5 w-3.5 shrink-0 text-zinc-500" />
+          <span className="shrink-0 text-zinc-400">媒体边缘端点:</span>
+          <span className="truncate font-mono text-zinc-200" title={stats.activeEdgeNode}>
+            {stats.activeEdgeNode || '未选择'}
+          </span>
+        </div>
       </div>
 
       {/* P2P Offload Progress Bar */}

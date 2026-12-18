@@ -360,13 +360,14 @@ func (m *Mesh) AnnounceSegment(ch *media.Channel, seg *media.Segment, playlist s
 		Timestamp:    time.Now().UnixMilli(),
 		Channel:      chCopy,
 		Segment: &media.SegmentMeta{
-			ChannelID:    seg.ChannelID,
-			Filename:     seg.Filename,
-			Seq:          seg.Seq,
-			Duration:     seg.Duration,
-			Size:         len(seg.Data),
-			OriginNodeID: seg.OriginNodeID,
-			Playlist:     playlist,
+			ChannelID:     seg.ChannelID,
+			Filename:      seg.Filename,
+			Seq:           seg.Seq,
+			Duration:      seg.Duration,
+			MediaStartSec: seg.MediaStartSec,
+			Size:          len(seg.Data),
+			OriginNodeID:  seg.OriginNodeID,
+			Playlist:      playlist,
 		},
 	}
 	m.markSeen(msg.MsgID)
@@ -407,7 +408,7 @@ func (m *Mesh) HandleGossip(msg GossipMessage) {
 			go func(meta media.SegmentMeta, ch *media.Channel) {
 				ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 				defer cancel()
-				seg, err := m.FetchSegmentP2P(ctx, meta.ChannelID, meta.Filename, meta.Seq, meta.Duration)
+				seg, err := m.FetchSegmentP2P(ctx, meta.ChannelID, meta.Filename, meta.Seq, meta.Duration, meta.MediaStartSec)
 				if err != nil {
 					log.Printf("[p2p] prefetch %s/%s failed: %v", meta.ChannelID, meta.Filename, err)
 					return
@@ -467,7 +468,7 @@ func (m *Mesh) broadcastGossip(msg GossipMessage, excludePeerID string) {
 }
 
 // FetchSegmentP2P fetches a missing HLS segment from backend P2P peers with singleflight deduplication.
-func (m *Mesh) FetchSegmentP2P(ctx context.Context, channelID, filename string, seq int64, duration float64) (*media.Segment, error) {
+func (m *Mesh) FetchSegmentP2P(ctx context.Context, channelID, filename string, seq int64, duration, mediaStartSec float64) (*media.Segment, error) {
 	if seg, ok := m.store.GetSegment(channelID, filename); ok {
 		return seg, nil
 	}
@@ -537,6 +538,7 @@ func (m *Mesh) FetchSegmentP2P(ctx context.Context, channelID, filename string, 
 			Filename:      filename,
 			Seq:           seq,
 			Duration:      duration,
+			MediaStartSec: mediaStartSec,
 			ContentType:   resp.Header.Get("Content-Type"),
 			Data:          data,
 			CreatedAt:     time.Now().UnixMilli(),
@@ -588,6 +590,86 @@ func (m *Mesh) FetchPlaylistP2P(ctx context.Context, channelID string) (string, 
 		}
 	}
 	return "", errors.New("playlist not found on peers")
+}
+
+// FetchSegmentListP2P fetches the authoritative retained segment list from backend peers
+// and merges it into the local store so edge nodes can serve full DVR / from-start playback.
+func (m *Mesh) FetchSegmentListP2P(ctx context.Context, channelID string) (*media.ChannelSegments, error) {
+	peers := m.ListPeers()
+	if len(peers) == 0 {
+		return nil, errors.New("no p2p peers available")
+	}
+	var best *media.ChannelSegments
+	for _, peer := range peers {
+		url := fmt.Sprintf("%s/p2p/segments-list/%s", peer.P2PURL, channelID)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		if err != nil {
+			continue
+		}
+		if m.cfg.P2PSecret != "" {
+			req.Header.Set("X-P2P-Secret", m.cfg.P2PSecret)
+		}
+		resp, err := m.client.Do(req)
+		if err != nil {
+			continue
+		}
+		if resp.StatusCode != http.StatusOK {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+			continue
+		}
+		var list media.ChannelSegments
+		err = json.NewDecoder(io.LimitReader(resp.Body, 8*1024*1024)).Decode(&list)
+		resp.Body.Close()
+		if err != nil || len(list.Segments) == 0 {
+			continue
+		}
+		if best == nil || len(list.Segments) > len(best.Segments) {
+			cp := list
+			best = &cp
+		}
+	}
+	if best == nil {
+		return nil, errors.New("segment list not found on peers")
+	}
+	m.store.MergeRemoteSegmentList(best)
+	return best, nil
+}
+
+// FetchDVRPlaylistP2P fetches a full DVR HLS playlist from peers when this edge node
+// does not hold the complete retained segment timeline yet.
+func (m *Mesh) FetchDVRPlaylistP2P(ctx context.Context, channelID string) (string, error) {
+	if _, err := m.FetchSegmentListP2P(ctx, channelID); err == nil {
+		if pl, ok := m.store.GetDVRPlaylist(channelID); ok {
+			return pl, nil
+		}
+	}
+	peers := m.ListPeers()
+	for _, peer := range peers {
+		url := fmt.Sprintf("%s/p2p/dvr-playlist/%s", peer.P2PURL, channelID)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		if err != nil {
+			continue
+		}
+		if m.cfg.P2PSecret != "" {
+			req.Header.Set("X-P2P-Secret", m.cfg.P2PSecret)
+		}
+		resp, err := m.client.Do(req)
+		if err != nil {
+			continue
+		}
+		if resp.StatusCode != http.StatusOK {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+			continue
+		}
+		raw, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
+		resp.Body.Close()
+		if err == nil && len(raw) > 0 {
+			return string(raw), nil
+		}
+	}
+	return "", errors.New("dvr playlist not found on peers")
 }
 
 func (m *Mesh) orderedCandidatesFor(segKey string) []PeerInfo {

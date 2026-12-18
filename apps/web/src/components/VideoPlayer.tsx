@@ -1,9 +1,11 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import Hls from 'hls.js';
-import { MessageSquare, Radio, RefreshCw } from 'lucide-react';
-import type { ChatMessage } from '../types';
+import { History, MessageSquare, Radio, RefreshCw, RotateCcw } from 'lucide-react';
+import { fetchChannelSegments, fetchTimelineDanmaku, formatMediaTime } from '../lib/api';
+import type { ChatMessage, PlaybackMode, PrefetchStatus } from '../types';
 import type { P2PEngine } from '../p2p/p2pEngine';
 import { createHlsP2PLoader } from '../p2p/hlsP2pLoader';
+import { SegmentPrefetcher } from '../p2p/prefetcher';
 
 interface DanmakuBubble {
   id: string;
@@ -11,120 +13,345 @@ interface DanmakuBubble {
   topPct: number;
 }
 
+interface FragAnchor {
+  sn: number;
+  fragStart: number;
+  mediaStartSec: number;
+}
+
 interface VideoPlayerProps {
   channelId: string;
+  channelEpoch?: number;
+  segmentDuration?: number;
   edgeNodes: string[];
   p2pEngine: P2PEngine | null;
   incomingDanmaku: ChatMessage | null;
   isLive: boolean;
+  onMediaTimeChange?: (mediaTimeSec: number) => void;
 }
 
 export function VideoPlayer({
   channelId,
+  channelEpoch,
+  segmentDuration = 2.0,
   edgeNodes,
   p2pEngine,
   incomingDanmaku,
   isLive,
+  onMediaTimeChange,
 }: VideoPlayerProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const hlsRef = useRef<Hls | null>(null);
+  const prefetcherRef = useRef<SegmentPrefetcher | null>(null);
+
   // Node list is read through a ref so it can change (nodes joining/leaving,
   // requests landing on different nodes) without rebuilding the player.
   const edgeNodesRef = useRef(edgeNodes);
   edgeNodesRef.current = edgeNodes;
 
+  const segStartBySeqRef = useRef<Map<number, number>>(new Map());
+  const fragAnchorRef = useRef<FragAnchor | null>(null);
+  const timelineDanmakuRef = useRef<ChatMessage[]>([]);
+  const replayedIdsRef = useRef<Set<string>>(new Set());
+  const lastMediaTimeRef = useRef<number>(-1);
+  const onMediaTimeChangeRef = useRef(onMediaTimeChange);
+  onMediaTimeChangeRef.current = onMediaTimeChange;
+
+  const [mode, setMode] = useState<PlaybackMode>('live');
+  const modeRef = useRef<PlaybackMode>('live');
+  modeRef.current = mode;
+
   const [status, setStatus] = useState<'loading' | 'playing' | 'offline'>('loading');
   const [liveLatency, setLiveLatency] = useState<number | null>(null);
+  const [displayMediaTime, setDisplayMediaTime] = useState<number | null>(null);
+  const [prefetchStatus, setPrefetchStatus] = useState<PrefetchStatus | null>(null);
   const [showDanmaku, setShowDanmaku] = useState(true);
+  const showDanmakuRef = useRef(showDanmaku);
+  showDanmakuRef.current = showDanmaku;
+
   const [danmakus, setDanmakus] = useState<DanmakuBubble[]>([]);
   const [reloadNonce, setReloadNonce] = useState(0);
 
-  // Append incoming danmaku bubbles
-  useEffect(() => {
-    if (!incomingDanmaku || !incomingDanmaku.danmaku || !showDanmaku) return;
+  const spawnBubble = useCallback((msg: ChatMessage) => {
+    if (!msg.danmaku || !showDanmakuRef.current) return;
     const bubble: DanmakuBubble = {
-      id: `${incomingDanmaku.id}-${Date.now()}`,
-      text: `${incomingDanmaku.nickname}: ${incomingDanmaku.text}`,
+      id: `${msg.id}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      text: `${msg.nickname}: ${msg.text}`,
       topPct: 8 + Math.floor(Math.random() * 68),
     };
-    setDanmakus((prev) => [...prev.slice(-24), bubble]);
-    const timer = window.setTimeout(() => {
+    setDanmakus((prev) => [...prev.slice(-28), bubble]);
+    window.setTimeout(() => {
       setDanmakus((prev) => prev.filter((b) => b.id !== bubble.id));
     }, 9500);
-    return () => clearTimeout(timer);
-  }, [incomingDanmaku, showDanmaku]);
+  }, []);
 
+  // Load persisted time-tagged danmaku from CF RoomDO SQLite for this channel/epoch
+  useEffect(() => {
+    let active = true;
+    const loadHistory = async () => {
+      const items = await fetchTimelineDanmaku(channelId, channelEpoch);
+      if (!active) return;
+      timelineDanmakuRef.current = items;
+    };
+    void loadHistory();
+    return () => {
+      active = false;
+    };
+  }, [channelId, channelEpoch, mode, reloadNonce]);
+
+  // Keep segment media-time map populated even in LIVE mode so sent danmaku get accurate mediaTimeSec
+  useEffect(() => {
+    let active = true;
+    const syncSegmentMap = async () => {
+      const manifest = await fetchChannelSegments(edgeNodesRef.current, channelId);
+      if (!active || !manifest) return;
+      const map = segStartBySeqRef.current;
+      for (const seg of manifest.segments) {
+        map.set(seg.seq, seg.mediaStartSec);
+      }
+    };
+    void syncSegmentMap();
+    const timer = window.setInterval(() => void syncSegmentMap(), 12_000);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [channelId, channelEpoch]);
+
+  // Handle newly arriving live danmaku messages
+  useEffect(() => {
+    if (!incomingDanmaku) return;
+
+    // Record into local timeline cache so scrubbing/replaying includes newly sent messages
+    if (
+      incomingDanmaku.danmaku &&
+      typeof incomingDanmaku.mediaTimeSec === 'number' &&
+      !timelineDanmakuRef.current.some((m) => m.id === incomingDanmaku.id)
+    ) {
+      timelineDanmakuRef.current = [...timelineDanmakuRef.current, incomingDanmaku].sort(
+        (a, b) => (a.mediaTimeSec ?? 0) - (b.mediaTimeSec ?? 0)
+      );
+    }
+
+    if (!incomingDanmaku.danmaku || !showDanmakuRef.current) return;
+
+    const isSelf = Boolean(p2pEngine && incomingDanmaku.peerId === p2pEngine.peerId);
+    const currentMedia = lastMediaTimeRef.current;
+    const nearCurrentTime =
+      typeof incomingDanmaku.mediaTimeSec === 'number' &&
+      currentMedia >= 0 &&
+      Math.abs(incomingDanmaku.mediaTimeSec - currentMedia) <= 3.5;
+
+    // In LIVE mode float immediately; in From-Start replay mode float immediately if sent by self
+    // or matching the viewer's current playback timestamp (otherwise it will replay at its exact moment).
+    if (modeRef.current === 'live' || isSelf || nearCurrentTime) {
+      replayedIdsRef.current.add(incomingDanmaku.id);
+      spawnBubble(incomingDanmaku);
+    }
+  }, [incomingDanmaku, p2pEngine, spawnBubble]);
+
+  // Periodic stream-time tracker & time-tagged historical danmaku replay engine
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      const video = videoRef.current;
+      const anchor = fragAnchorRef.current;
+      if (!video || !anchor || video.readyState < 2) return;
+
+      const offsetInFrag = Math.max(0, video.currentTime - anchor.fragStart);
+      const currentMediaSec = Math.round((anchor.mediaStartSec + offsetInFrag) * 10) / 10;
+
+      setDisplayMediaTime(currentMediaSec);
+      onMediaTimeChangeRef.current?.(currentMediaSec);
+
+      const prevTime = lastMediaTimeRef.current;
+      lastMediaTimeRef.current = currentMediaSec;
+
+      if (video.paused || !showDanmakuRef.current) return;
+
+      // Detect seek / initial jump -> reset replay watermark without dumping skipped danmaku
+      if (prevTime < 0 || Math.abs(currentMediaSec - prevTime) > 3.5) {
+        if (prevTime >= 0 && currentMediaSec < prevTime) {
+          // User sought backwards: allow danmaku at/after the new position to replay again
+          for (const item of timelineDanmakuRef.current) {
+            if (typeof item.mediaTimeSec === 'number' && item.mediaTimeSec >= currentMediaSec - 0.5) {
+              replayedIdsRef.current.delete(item.id);
+            }
+          }
+        }
+        return;
+      }
+
+      // Replay time-tagged historical danmaku whose timestamp falls in (prevTime, currentMediaSec]
+      if (modeRef.current === 'from-start' && currentMediaSec > prevTime) {
+        const list = timelineDanmakuRef.current;
+        for (let i = 0; i < list.length; i++) {
+          const item = list[i];
+          const t = item.mediaTimeSec;
+          if (typeof t !== 'number') continue;
+          if (t > currentMediaSec) break;
+          if (t > prevTime && t <= currentMediaSec && !replayedIdsRef.current.has(item.id)) {
+            replayedIdsRef.current.add(item.id);
+            spawnBubble(item);
+          }
+        }
+      }
+    }, 200);
+
+    return () => clearInterval(timer);
+  }, [spawnBubble]);
+
+  // Core HLS + P2P + From-Start Prefetcher lifecycle
   useEffect(() => {
     const video = videoRef.current;
     const edges = edgeNodesRef.current.filter(Boolean);
     if (!video || !p2pEngine || edges.length === 0) return;
 
+    let cancelled = false;
     setStatus('loading');
-    const streamUrl = `${edges[0].replace(/\/+$/, '')}/hls/${encodeURIComponent(channelId)}/index.m3u8`;
+    fragAnchorRef.current = null;
+    lastMediaTimeRef.current = -1;
+    replayedIdsRef.current.clear();
+
+    const playlistFile = mode === 'from-start' ? 'dvr.m3u8' : 'index.m3u8';
+    const streamUrl = `${edges[0].replace(/\/+$/, '')}/hls/${encodeURIComponent(channelId)}/${playlistFile}`;
     p2pEngine.setActiveEdgeNode(edges[0]);
 
-    if (Hls.isSupported()) {
-      const CustomLoader = createHlsP2PLoader({
-        engine: p2pEngine,
-        getEdgeNodes: () => edgeNodesRef.current,
-      });
+    let prefetcher: SegmentPrefetcher | null = null;
+    let hls: Hls | null = null;
 
-      const hls = new Hls({
-        lowLatencyMode: false,
-        liveSyncDurationCount: 3,
-        // Let a slow connection fall behind and buffer instead of seeking / switching.
-        liveMaxLatencyDurationCount: 20,
-        maxBufferLength: 30,
-        maxMaxBufferLength: 60,
-        backBufferLength: 20,
-        loader: CustomLoader as unknown as typeof Hls.DefaultConfig.loader,
-      });
-      hlsRef.current = hls;
-
-      hls.loadSource(streamUrl);
-      hls.attachMedia(video);
-
-      hls.on(Hls.Events.MANIFEST_PARSED, () => {
-        setStatus('playing');
-        void video.play().catch(() => {
-          // Autoplay may be blocked until user clicks play
+    const bootPlayer = async () => {
+      // In "从头开始播放" mode: first fetch server segment resource list and start sliding-window
+      // concurrent P2P + multi-node HTTP prefetcher so segments are pulled ahead aggressively.
+      if (mode === 'from-start') {
+        prefetcher = new SegmentPrefetcher({
+          channelId,
+          engine: p2pEngine,
+          getEdgeNodes: () => edgeNodesRef.current,
+          onManifest: (manifest) => {
+            const map = segStartBySeqRef.current;
+            for (const seg of manifest.segments) {
+              map.set(seg.seq, seg.mediaStartSec);
+            }
+          },
+          onStatus: (st) => {
+            if (!cancelled) setPrefetchStatus(st);
+          },
         });
-      });
+        prefetcherRef.current = prefetcher;
+        await prefetcher.start();
+        if (cancelled) return;
+      } else {
+        setPrefetchStatus(null);
+      }
 
-      hls.on(Hls.Events.FRAG_BUFFERED, () => {
-        setStatus('playing');
-        if (typeof hls.latency === 'number' && Number.isFinite(hls.latency)) {
-          setLiveLatency(Math.round(hls.latency * 10) / 10);
-        }
-      });
+      if (Hls.isSupported()) {
+        const CustomLoader = createHlsP2PLoader({
+          engine: p2pEngine,
+          getEdgeNodes: () => edgeNodesRef.current,
+        });
 
-      hls.on(Hls.Events.ERROR, (_ev, data) => {
-        if (data.fatal) {
-          if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
-            setStatus('offline');
-          } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
-            hls.recoverMediaError();
-          } else {
-            setStatus('offline');
+        hls = new Hls({
+          lowLatencyMode: false,
+          startPosition: mode === 'from-start' ? 0 : -1,
+          liveSyncDurationCount: mode === 'from-start' ? 3 : 3,
+          // In from-start mode never auto-jump viewer forward to live edge!
+          liveMaxLatencyDurationCount: mode === 'from-start' ? Infinity : 20,
+          maxBufferLength: mode === 'from-start' ? 45 : 30,
+          maxMaxBufferLength: 90,
+          backBufferLength: mode === 'from-start' ? 60 : 20,
+          loader: CustomLoader as unknown as typeof Hls.DefaultConfig.loader,
+        });
+        hlsRef.current = hls;
+
+        hls.loadSource(streamUrl);
+        hls.attachMedia(video);
+
+        hls.on(Hls.Events.MANIFEST_PARSED, () => {
+          setStatus('playing');
+          if (mode === 'from-start') {
+            video.currentTime = 0;
           }
-        }
-      });
+          void video.play().catch(() => {
+            // Autoplay may be blocked until user clicks play
+          });
+        });
 
-      return () => {
-        hls.destroy();
-        hlsRef.current = null;
-      };
-    } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
-      // Safari native HLS fallback
-      video.src = streamUrl;
-      video.addEventListener('loadedmetadata', () => {
-        setStatus('playing');
+        hls.on(Hls.Events.FRAG_CHANGED, (_ev, data) => {
+          const sn = typeof data.frag.sn === 'number' ? data.frag.sn : Number(data.frag.sn);
+          if (Number.isFinite(sn)) {
+            const mappedStart = segStartBySeqRef.current.get(sn);
+            const mediaStartSec =
+              typeof mappedStart === 'number' ? mappedStart : sn * segmentDuration;
+            fragAnchorRef.current = {
+              sn,
+              fragStart: data.frag.start,
+              mediaStartSec,
+            };
+            prefetcherRef.current?.updateCurrentSeq(sn);
+          }
+        });
+
+        hls.on(Hls.Events.FRAG_BUFFERED, () => {
+          setStatus('playing');
+          if (typeof hls?.latency === 'number' && Number.isFinite(hls.latency)) {
+            setLiveLatency(Math.round(hls.latency * 10) / 10);
+          }
+        });
+
+        hls.on(Hls.Events.ERROR, (_ev, data) => {
+          if (data.fatal) {
+            if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+              setStatus('offline');
+            } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+              hls?.recoverMediaError();
+            } else {
+              setStatus('offline');
+            }
+          }
+        });
+      } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
+        // Safari native HLS fallback
+        video.src = streamUrl;
+        video.addEventListener('loadedmetadata', () => {
+          setStatus('playing');
+          if (mode === 'from-start') {
+            video.currentTime = 0;
+          }
+          void video.play().catch(() => {});
+        });
+      }
+    };
+
+    void bootPlayer();
+
+    return () => {
+      cancelled = true;
+      prefetcher?.stop();
+      prefetcherRef.current = null;
+      hls?.destroy();
+      hlsRef.current = null;
+    };
+  }, [channelId, p2pEngine, mode, reloadNonce, segmentDuration]);
+
+  const handlePlayFromStart = () => {
+    replayedIdsRef.current.clear();
+    lastMediaTimeRef.current = -1;
+    if (mode === 'from-start') {
+      const video = videoRef.current;
+      if (video) {
+        video.currentTime = 0;
         void video.play().catch(() => {});
-      });
+      }
+    } else {
+      setMode('from-start');
     }
-  }, [channelId, p2pEngine, reloadNonce]);
+  };
 
-  const jumpToLiveEdge = () => {
+  const handleJumpToLiveEdge = () => {
+    if (mode !== 'live') {
+      setMode('live');
+      return;
+    }
     const hls = hlsRef.current;
     const video = videoRef.current;
     if (hls && video && typeof hls.liveSyncPosition === 'number' && hls.liveSyncPosition > 0) {
@@ -170,7 +397,9 @@ export function VideoPlayer({
             />
             <p className="text-base font-semibold text-white">
               {status === 'loading'
-                ? '正在连接分布式 P2P 直播流...'
+                ? mode === 'from-start'
+                  ? '正在拉取历史分片列表并启动 P2P 并发预取...'
+                  : '正在连接分布式 P2P 直播流...'
                 : isLive
                   ? '流正在缓冲或暂时不可达'
                   : '当前放映厅尚未开播'}
@@ -189,24 +418,77 @@ export function VideoPlayer({
         )}
       </div>
 
-      {/* Live Control Strip */}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-t border-zinc-800/90 bg-zinc-900/90 px-4 py-2.5 text-xs">
-        <div className="flex items-center gap-3">
-          <span className="flex items-center gap-1.5 font-medium text-emerald-400">
-            <span className={`h-2 w-2 rounded-full ${status === 'playing' ? 'bg-emerald-400 animate-pulse' : 'bg-zinc-600'}`} />
-            {status === 'playing' ? 'LIVE 同步中' : '等待信号'}
+      {/* Live & From-Start Control Strip */}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-zinc-800/90 bg-zinc-900/90 px-4 py-2.5 text-xs">
+        <div className="flex flex-wrap items-center gap-2">
+          <span
+            className={`flex items-center gap-1.5 font-medium ${
+              mode === 'from-start' ? 'text-sky-400' : 'text-emerald-400'
+            }`}
+          >
+            <span
+              className={`h-2 w-2 rounded-full ${
+                status === 'playing'
+                  ? mode === 'from-start'
+                    ? 'bg-sky-400 animate-pulse'
+                    : 'bg-emerald-400 animate-pulse'
+                  : 'bg-zinc-600'
+              }`}
+            />
+            {status !== 'playing'
+              ? '等待信号'
+              : mode === 'from-start'
+                ? '从头回看中'
+                : 'LIVE 同步中'}
           </span>
-          {liveLatency !== null && (
+
+          {displayMediaTime !== null && (
+            <span className="rounded bg-zinc-800 px-2 py-0.5 font-mono text-zinc-300">
+              {formatMediaTime(displayMediaTime)}
+            </span>
+          )}
+
+          {mode === 'live' && liveLatency !== null && (
             <span className="rounded bg-zinc-800 px-2 py-0.5 text-zinc-300">
               延迟 {liveLatency}s
             </span>
           )}
+
+          {mode === 'from-start' && prefetchStatus && prefetchStatus.totalSegments > 0 && (
+            <span
+              title="当前滑动预取窗口已缓存分片数 / 服务端可回看总分片数"
+              className="flex items-center gap-1 rounded bg-sky-500/15 border border-sky-500/30 px-2 py-0.5 text-sky-300"
+            >
+              <History className="h-3 w-3" />
+              预取 {prefetchStatus.windowCached}/{prefetchStatus.windowSize} (总 {prefetchStatus.totalSegments} 片)
+            </span>
+          )}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
           <button
-            onClick={jumpToLiveEdge}
-            className="rounded-md border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-zinc-200 hover:bg-zinc-700 cursor-pointer"
+            onClick={handlePlayFromStart}
+            className={`flex items-center gap-1 rounded-md border px-2.5 py-1 cursor-pointer transition-colors ${
+              mode === 'from-start'
+                ? 'border-sky-500/50 bg-sky-500/20 text-sky-200'
+                : 'border-zinc-700 bg-zinc-800 text-zinc-200 hover:bg-zinc-700'
+            }`}
+          >
+            <RotateCcw className="h-3 w-3" />
+            从头开始播放
+          </button>
+
+          <button
+            onClick={handleJumpToLiveEdge}
+            className={`rounded-md border px-2.5 py-1 cursor-pointer transition-colors ${
+              mode === 'live'
+                ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                : 'border-zinc-700 bg-zinc-800 text-zinc-200 hover:bg-zinc-700'
+            }`}
           >
             回到直播最新点
           </button>
+
           <button
             onClick={() => setShowDanmaku((v) => !v)}
             className={`flex items-center gap-1 rounded-md border px-2.5 py-1 cursor-pointer ${

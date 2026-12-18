@@ -50,9 +50,9 @@ export default {
       return stub.fetch(request);
     }
 
-    const roomStatsMatch = path.match(/^\/api\/rooms\/([a-zA-Z0-9_-]+)\/stats$/);
-    if (roomStatsMatch) {
-      const channelId = roomStatsMatch[1];
+    const roomApiMatch = path.match(/^\/api\/rooms\/([a-zA-Z0-9_-]+)\/(stats|danmaku)$/);
+    if (roomApiMatch) {
+      const channelId = roomApiMatch[1];
       const stub = env.ROOM_DO.get(env.ROOM_DO.idFromName(channelId));
       return withCORS(await stub.fetch(request));
     }

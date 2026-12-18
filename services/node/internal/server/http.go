@@ -48,8 +48,10 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/node/info", s.handleNodeInfo)
 	s.mux.HandleFunc("GET /api/v1/channels", s.handleListChannels)
 
-	// Viewer HLS Edge endpoints (with transparent backend P2P fallback)
+	// Viewer HLS Edge & DVR Resource List endpoints (with transparent backend P2P fallback)
+	s.mux.HandleFunc("GET /api/v1/channels/{channel}/segments", s.handleListChannelSegments)
 	s.mux.HandleFunc("GET /hls/{channel}/index.m3u8", s.handleHLSPlaylist)
+	s.mux.HandleFunc("GET /hls/{channel}/dvr.m3u8", s.handleHLSDVRPlaylist)
 	s.mux.HandleFunc("GET /hls/{channel}/{filename}", s.handleHLSSegment)
 
 	// Backend-to-Backend P2P Mesh RPC endpoints
@@ -58,6 +60,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /p2p/peers", s.withP2PAuth(s.handleP2PPeers))
 	s.mux.HandleFunc("GET /p2p/segments/{channel}/{filename}", s.withP2PAuth(s.handleP2PGetSegment))
 	s.mux.HandleFunc("GET /p2p/playlist/{channel}", s.withP2PAuth(s.handleP2PGetPlaylist))
+	s.mux.HandleFunc("GET /p2p/dvr-playlist/{channel}", s.withP2PAuth(s.handleP2PGetDVRPlaylist))
+	s.mux.HandleFunc("GET /p2p/segments-list/{channel}", s.withP2PAuth(s.handleP2PGetSegmentList))
 	s.mux.HandleFunc("GET /p2p/assets/{assetId}", s.withP2PAuth(s.handleP2PGetAsset))
 
 	// Direct HTTP Push Ingest (supports remote FFmpeg `-f hls -method PUT` or custom encoders)
@@ -133,6 +137,52 @@ func (s *Server) handleHLSPlaylist(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write([]byte(pl))
 }
 
+func (s *Server) handleHLSDVRPlaylist(w http.ResponseWriter, r *http.Request) {
+	channelID := r.PathValue("channel")
+	// Edge nodes sync authoritative segment list from peers if they may be missing older segments
+	if s.cfg.Role == "edge" {
+		_, _ = s.mesh.FetchSegmentListP2P(r.Context(), channelID)
+	}
+	pl, ok := s.store.GetDVRPlaylist(channelID)
+	cacheStatus := "HIT"
+	if !ok {
+		cacheStatus = "P2P-FETCH"
+		fetched, err := s.mesh.FetchDVRPlaylistP2P(r.Context(), channelID)
+		if err != nil {
+			http.Error(w, "dvr playlist not available", http.StatusNotFound)
+			return
+		}
+		pl = fetched
+	}
+
+	w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+	w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
+	w.Header().Set("X-Served-By", s.cfg.NodeID)
+	w.Header().Set("X-Cache-Status", cacheStatus)
+	_, _ = w.Write([]byte(pl))
+}
+
+func (s *Server) handleListChannelSegments(w http.ResponseWriter, r *http.Request) {
+	channelID := r.PathValue("channel")
+	if s.cfg.Role == "edge" {
+		_, _ = s.mesh.FetchSegmentListP2P(r.Context(), channelID)
+	}
+	list, ok := s.store.GetChannelSegments(channelID)
+	if !ok || list.TotalSegments == 0 {
+		if fetched, err := s.mesh.FetchSegmentListP2P(r.Context(), channelID); err == nil {
+			list = fetched
+			ok = true
+		}
+	}
+	if !ok {
+		http.Error(w, "channel segments not available", http.StatusNotFound)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
+	w.Header().Set("X-Served-By", s.cfg.NodeID)
+	writeJSON(w, http.StatusOK, list)
+}
+
 func (s *Server) handleHLSSegment(w http.ResponseWriter, r *http.Request) {
 	channelID := r.PathValue("channel")
 	filename := r.PathValue("filename")
@@ -145,7 +195,7 @@ func (s *Server) handleHLSSegment(w http.ResponseWriter, r *http.Request) {
 	cacheStatus := "HIT"
 	if !ok {
 		cacheStatus = "P2P-FETCH"
-		fetched, err := s.mesh.FetchSegmentP2P(r.Context(), channelID, filename, 0, 2.0)
+		fetched, err := s.mesh.FetchSegmentP2P(r.Context(), channelID, filename, 0, 2.0, 0)
 		if err != nil {
 			http.Error(w, "segment not found", http.StatusNotFound)
 			return
@@ -218,6 +268,27 @@ func (s *Server) handleP2PGetPlaylist(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
 	_, _ = w.Write([]byte(pl))
+}
+
+func (s *Server) handleP2PGetDVRPlaylist(w http.ResponseWriter, r *http.Request) {
+	channelID := r.PathValue("channel")
+	pl, ok := s.store.GetDVRPlaylist(channelID)
+	if !ok {
+		http.Error(w, "dvr playlist not held", http.StatusNotFound)
+		return
+	}
+	w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+	_, _ = w.Write([]byte(pl))
+}
+
+func (s *Server) handleP2PGetSegmentList(w http.ResponseWriter, r *http.Request) {
+	channelID := r.PathValue("channel")
+	list, ok := s.store.GetChannelSegments(channelID)
+	if !ok || list.TotalSegments == 0 {
+		http.Error(w, "segment list not held", http.StatusNotFound)
+		return
+	}
+	writeJSON(w, http.StatusOK, list)
 }
 
 func (s *Server) handleP2PGetAsset(w http.ResponseWriter, r *http.Request) {

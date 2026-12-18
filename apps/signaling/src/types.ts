@@ -63,6 +63,8 @@ export interface ChatMessage {
   text: string;
   danmaku: boolean;
   timestamp: number;
+  epoch?: number;
+  mediaTimeSec?: number;
 }
 
 export interface PeerAttachment {
@@ -86,6 +88,14 @@ export type ClientToRoomMessage =
       type: 'chat';
       text: string;
       danmaku?: boolean;
+      epoch?: number;
+      mediaTimeSec?: number;
+    }
+  | {
+      type: 'get_timeline_danmaku';
+      epoch?: number;
+      fromSec?: number;
+      toSec?: number;
     }
   | {
       type: 'stats';

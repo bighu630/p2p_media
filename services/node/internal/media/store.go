@@ -25,6 +25,13 @@ const (
 	SourceHTTPPush SourceType = "http_push"
 )
 
+const (
+	// DefaultLiveWindowSec keeps ~10 minutes of live segments for DVR / time-shift playback.
+	DefaultLiveWindowSec = 600.0
+	// MaxVODSegments caps VOD retention (~8 hours at 2s segments) to guard disk bounds.
+	MaxVODSegments = 14400
+)
+
 type Channel struct {
 	ID              string     `json:"id"`
 	Name            string     `json:"name"`
@@ -86,6 +93,7 @@ type Segment struct {
 	Filename      string
 	Seq           int64
 	Duration      float64
+	MediaStartSec float64
 	ContentType   string
 	Data          []byte
 	CreatedAt     int64
@@ -93,14 +101,36 @@ type Segment struct {
 	FetchedViaP2P bool
 }
 
+type SegmentInfo struct {
+	Filename      string  `json:"filename"`
+	Seq           int64   `json:"seq"`
+	Duration      float64 `json:"duration"`
+	Size          int     `json:"size"`
+	MediaStartSec float64 `json:"mediaStartSec"`
+	CreatedAt     int64   `json:"createdAt"`
+}
+
+type ChannelSegments struct {
+	ChannelID       string        `json:"channelId"`
+	SourceType      SourceType    `json:"sourceType"`
+	Live            bool          `json:"live"`
+	Epoch           int64         `json:"epoch"`
+	SegmentDuration float64       `json:"segmentDuration"`
+	WindowStartSec  float64       `json:"windowStartSec"`
+	WindowEndSec    float64       `json:"windowEndSec"`
+	TotalSegments   int           `json:"totalSegments"`
+	Segments        []SegmentInfo `json:"segments"`
+}
+
 type SegmentMeta struct {
-	ChannelID    string  `json:"channelId"`
-	Filename     string  `json:"filename"`
-	Seq          int64   `json:"seq"`
-	Duration     float64 `json:"duration"`
-	Size         int     `json:"size"`
-	OriginNodeID string  `json:"originNodeId"`
-	Playlist     string  `json:"playlist,omitempty"`
+	ChannelID     string  `json:"channelId"`
+	Filename      string  `json:"filename"`
+	Seq           int64   `json:"seq"`
+	Duration      float64 `json:"duration"`
+	MediaStartSec float64 `json:"mediaStartSec"`
+	Size          int     `json:"size"`
+	OriginNodeID  string  `json:"originNodeId"`
+	Playlist      string  `json:"playlist,omitempty"`
 }
 
 type StatsSnapshot struct {
@@ -136,12 +166,13 @@ type Store struct {
 	role          string // origin | edge | hybrid — edge nodes never own channels
 	dataDir       string
 	maxCacheBytes int64
+	liveWindowSec float64
 	cacheUsed     int64
 
-	channels     map[string]*Channel
-	assets       map[string]*Asset
-	playlists    map[string]*playlistRecord
-	channelOrder map[string][]*Segment // sliding window for synthetic m3u8
+	channels        map[string]*Channel
+	assets          map[string]*Asset
+	playlists       map[string]*playlistRecord
+	channelTimeline map[string][]*SegmentInfo // full retained timeline (10m live / full VOD)
 
 	lruList *list.List
 	lruMap  map[string]*list.Element
@@ -161,6 +192,9 @@ func NewStore(nodeID, role, dataDir string, maxCacheMB int) (*Store, error) {
 	if err := os.MkdirAll(filepath.Join(dataDir, "live"), 0o755); err != nil {
 		return nil, err
 	}
+	if err := os.MkdirAll(filepath.Join(dataDir, "segments"), 0o755); err != nil {
+		return nil, err
+	}
 
 	maxBytes := int64(maxCacheMB) * 1024 * 1024
 	if maxBytes <= 0 {
@@ -168,16 +202,17 @@ func NewStore(nodeID, role, dataDir string, maxCacheMB int) (*Store, error) {
 	}
 
 	s := &Store{
-		nodeID:        nodeID,
-		role:          role,
-		dataDir:       dataDir,
-		maxCacheBytes: maxBytes,
-		channels:      make(map[string]*Channel),
-		assets:        make(map[string]*Asset),
-		playlists:     make(map[string]*playlistRecord),
-		channelOrder:  make(map[string][]*Segment),
-		lruList:       list.New(),
-		lruMap:        make(map[string]*list.Element),
+		nodeID:          nodeID,
+		role:            role,
+		dataDir:         dataDir,
+		maxCacheBytes:   maxBytes,
+		liveWindowSec:   DefaultLiveWindowSec,
+		channels:        make(map[string]*Channel),
+		assets:          make(map[string]*Asset),
+		playlists:       make(map[string]*playlistRecord),
+		channelTimeline: make(map[string][]*SegmentInfo),
+		lruList:         list.New(),
+		lruMap:          make(map[string]*list.Element),
 	}
 
 	s.loadMeta()
@@ -206,6 +241,15 @@ func NewStore(nodeID, role, dataDir string, maxCacheMB int) (*Store, error) {
 	return s, nil
 }
 
+// SetLiveWindowSec overrides the live DVR retention window (useful in tests or custom deployments).
+func (s *Store) SetLiveWindowSec(sec float64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if sec > 0 {
+		s.liveWindowSec = sec
+	}
+}
+
 func (s *Store) DataDir() string {
 	return s.dataDir
 }
@@ -216,6 +260,10 @@ func (s *Store) AssetsDir() string {
 
 func (s *Store) LiveDir(channelID string) string {
 	return filepath.Join(s.dataDir, "live", sanitizeID(channelID))
+}
+
+func (s *Store) SegmentsDir(channelID string) string {
+	return filepath.Join(s.dataDir, "segments", sanitizeID(channelID))
 }
 
 func (s *Store) PutChannel(ch *Channel) *Channel {
@@ -301,9 +349,8 @@ func (s *Store) DeleteChannel(id string) bool {
 	if _, ok := s.channels[id]; !ok {
 		return false
 	}
+	s.clearChannelSegmentsLocked(id)
 	delete(s.channels, id)
-	delete(s.playlists, id)
-	delete(s.channelOrder, id)
 	_ = s.saveMetaLocked()
 	return true
 }
@@ -394,19 +441,140 @@ func segmentKey(channelID, filename string) string {
 }
 
 func (s *Store) PutSegment(seg *Segment) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	if seg.CreatedAt == 0 {
 		seg.CreatedAt = time.Now().UnixMilli()
+	}
+	if seg.Duration <= 0 {
+		seg.Duration = 2.0
 	}
 	if seg.ContentType == "" {
 		seg.ContentType = inferSegmentContentType(seg.Filename)
 	}
 
+	// Persist segment bytes to disk outside the memory lock so older segments
+	// remain retrievable for 10-minute live DVR and full-movie VOD playback even
+	// after RAM LRU eviction.
+	segDir := s.SegmentsDir(seg.ChannelID)
+	if err := os.MkdirAll(segDir, 0o755); err == nil {
+		diskPath := filepath.Join(segDir, filepath.Base(seg.Filename))
+		tmpPath := diskPath + ".tmp"
+		if err := os.WriteFile(tmpPath, seg.Data, 0o644); err == nil {
+			_ = os.Rename(tmpPath, diskPath)
+		}
+	}
+
+	s.mu.Lock()
+	var filesToRemove []string
+
 	key := segmentKey(seg.ChannelID, seg.Filename)
 	size := int64(len(seg.Data))
 
+	s.putMemoryLRULocked(key, seg)
+
+	// Upsert into ordered channel timeline and compute canonical MediaStartSec.
+	timeline := s.channelTimeline[seg.ChannelID]
+	replaced := false
+	for i, existing := range timeline {
+		if existing.Filename == seg.Filename {
+			if seg.MediaStartSec == 0 && existing.MediaStartSec > 0 {
+				seg.MediaStartSec = existing.MediaStartSec
+			}
+			timeline[i] = &SegmentInfo{
+				Filename:      seg.Filename,
+				Seq:           seg.Seq,
+				Duration:      seg.Duration,
+				Size:          len(seg.Data),
+				MediaStartSec: seg.MediaStartSec,
+				CreatedAt:     seg.CreatedAt,
+			}
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		if seg.MediaStartSec == 0 && seg.Seq > 0 {
+			if n := len(timeline); n > 0 && timeline[n-1].Seq == seg.Seq-1 {
+				seg.MediaStartSec = timeline[n-1].MediaStartSec + timeline[n-1].Duration
+			} else {
+				seg.MediaStartSec = float64(seg.Seq) * seg.Duration
+			}
+		}
+		info := &SegmentInfo{
+			Filename:      seg.Filename,
+			Seq:           seg.Seq,
+			Duration:      seg.Duration,
+			Size:          len(seg.Data),
+			MediaStartSec: seg.MediaStartSec,
+			CreatedAt:     seg.CreatedAt,
+		}
+		timeline = append(timeline, info)
+		if len(timeline) >= 2 && timeline[len(timeline)-2].Seq > info.Seq {
+			sort.Slice(timeline, func(i, j int) bool {
+				return timeline[i].Seq < timeline[j].Seq
+			})
+		}
+	}
+
+	// Enforce retention policy:
+	// - VOD-to-Live keeps all segments from 00:00 (capped at MaxVODSegments).
+	// - Live streams (RTMP / SRT / HTTP Push) retain a sliding window of ~10 minutes.
+	isVOD := false
+	if ch, ok := s.channels[seg.ChannelID]; ok {
+		if seg.Seq > ch.LatestSeq {
+			ch.LatestSeq = seg.Seq
+		}
+		ch.UpdatedAt = time.Now().UnixMilli()
+		isVOD = ch.SourceType == SourceVODLive
+	}
+
+	if isVOD {
+		for len(timeline) > MaxVODSegments {
+			evicted := timeline[0]
+			timeline = timeline[1:]
+			filesToRemove = append(filesToRemove, evicted.Filename)
+		}
+	} else {
+		var totalDur float64
+		for _, item := range timeline {
+			totalDur += item.Duration
+		}
+		// Keep a small buffer above liveWindowSec so viewers always have full 10 minutes
+		limitSec := s.liveWindowSec + 10.0
+		for len(timeline) > 1 && totalDur-timeline[0].Duration >= limitSec {
+			evicted := timeline[0]
+			totalDur -= evicted.Duration
+			timeline = timeline[1:]
+			filesToRemove = append(filesToRemove, evicted.Filename)
+		}
+	}
+	s.channelTimeline[seg.ChannelID] = timeline
+
+	// Drop evicted files from RAM LRU as well
+	for _, fn := range filesToRemove {
+		evKey := segmentKey(seg.ChannelID, fn)
+		if elem, ok := s.lruMap[evKey]; ok {
+			entry := elem.Value.(*lruEntry)
+			s.lruList.Remove(elem)
+			delete(s.lruMap, evKey)
+			s.cacheUsed -= int64(len(entry.seg.Data))
+		}
+	}
+	s.mu.Unlock()
+
+	// Remove expired live segments from disk outside lock
+	for _, fn := range filesToRemove {
+		_ = os.Remove(filepath.Join(segDir, filepath.Base(fn)))
+	}
+
+	if seg.FetchedViaP2P {
+		s.p2pReceivedBytes.Add(size)
+	} else {
+		s.originBytes.Add(size)
+	}
+}
+
+func (s *Store) putMemoryLRULocked(key string, seg *Segment) {
+	size := int64(len(seg.Data))
 	if elem, exists := s.lruMap[key]; exists {
 		old := elem.Value.(*lruEntry).seg
 		s.cacheUsed -= int64(len(old.Data))
@@ -429,58 +597,74 @@ func (s *Store) PutSegment(seg *Segment) {
 		delete(s.lruMap, entry.key)
 		s.cacheUsed -= int64(len(entry.seg.Data))
 	}
-
-	// Track rolling window of segments per channel (last 10 segments) for synthetic playlist fallback
-	window := s.channelOrder[seg.ChannelID]
-	replaced := false
-	for i, existing := range window {
-		if existing.Filename == seg.Filename {
-			window[i] = seg
-			replaced = true
-			break
-		}
-	}
-	if !replaced {
-		window = append(window, seg)
-		if len(window) > 10 {
-			window = window[len(window)-10:]
-		}
-	}
-	s.channelOrder[seg.ChannelID] = window
-
-	if ch, ok := s.channels[seg.ChannelID]; ok {
-		if seg.Seq > ch.LatestSeq {
-			ch.LatestSeq = seg.Seq
-		}
-		ch.UpdatedAt = time.Now().UnixMilli()
-	}
-
-	if seg.FetchedViaP2P {
-		s.p2pReceivedBytes.Add(size)
-	} else {
-		s.originBytes.Add(size)
-	}
 }
 
 func (s *Store) GetSegment(channelID, filename string) (*Segment, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	key := segmentKey(channelID, filename)
-	elem, ok := s.lruMap[key]
-	if !ok {
+
+	s.mu.Lock()
+	if elem, ok := s.lruMap[key]; ok {
+		s.lruList.MoveToFront(elem)
+		seg := elem.Value.(*lruEntry).seg
+		s.mu.Unlock()
+		s.cacheHits.Add(1)
+		return seg, true
+	}
+
+	// Capture metadata if known before reading from disk outside lock
+	var info *SegmentInfo
+	for _, item := range s.channelTimeline[channelID] {
+		if item.Filename == filename {
+			cp := *item
+			info = &cp
+			break
+		}
+	}
+	s.mu.Unlock()
+
+	// Fallback to local disk persistence (retained 10-min live / full VOD segments)
+	diskPath := filepath.Join(s.SegmentsDir(channelID), filepath.Base(filename))
+	data, err := os.ReadFile(diskPath)
+	if err != nil || len(data) == 0 {
 		s.cacheMisses.Add(1)
 		return nil, false
 	}
-	s.lruList.MoveToFront(elem)
+
+	seg := &Segment{
+		ChannelID:   channelID,
+		Filename:    filename,
+		Duration:    2.0,
+		ContentType: inferSegmentContentType(filename),
+		Data:        data,
+		CreatedAt:   time.Now().UnixMilli(),
+	}
+	if info != nil {
+		seg.Seq = info.Seq
+		seg.Duration = info.Duration
+		seg.MediaStartSec = info.MediaStartSec
+		seg.CreatedAt = info.CreatedAt
+	}
+
+	s.mu.Lock()
+	s.putMemoryLRULocked(key, seg)
+	s.mu.Unlock()
+
 	s.cacheHits.Add(1)
-	return elem.Value.(*lruEntry).seg, true
+	return seg, true
 }
 
 func (s *Store) HasSegment(channelID, filename string) bool {
 	s.mu.RLock()
-	defer s.mu.RUnlock()
-	_, ok := s.lruMap[segmentKey(channelID, filename)]
-	return ok
+	_, inMem := s.lruMap[segmentKey(channelID, filename)]
+	s.mu.RUnlock()
+	if inMem {
+		return true
+	}
+	diskPath := filepath.Join(s.SegmentsDir(channelID), filepath.Base(filename))
+	if st, err := os.Stat(diskPath); err == nil && st.Size() > 0 {
+		return true
+	}
+	return false
 }
 
 func (s *Store) PutPlaylist(channelID, content string) {
@@ -500,32 +684,119 @@ func (s *Store) GetPlaylist(channelID string) (string, bool) {
 		return rec.content, true
 	}
 
-	// Synthesize a standard live HLS playlist from rolling segment window if available
-	window := s.channelOrder[channelID]
-	if len(window) == 0 {
+	// Synthesize a standard live HLS playlist from latest 8 segments of timeline
+	timeline := s.channelTimeline[channelID]
+	if len(timeline) == 0 {
 		return "", false
 	}
+	start := 0
+	if len(timeline) > 8 {
+		start = len(timeline) - 8
+	}
+	return buildHLSPlaylist(timeline[start:]), true
+}
 
+// GetDVRPlaylist builds an HLS playlist spanning every retained segment of the channel
+// (00:00..now for VOD-to-Live, or ~10 minutes..now for RTMP/SRT/HTTP live streams).
+func (s *Store) GetDVRPlaylist(channelID string) (string, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	timeline := s.channelTimeline[channelID]
+	if len(timeline) == 0 {
+		return "", false
+	}
+	return buildHLSPlaylist(timeline), true
+}
+
+// GetChannelSegments returns the full retained segment resource list for a channel.
+func (s *Store) GetChannelSegments(channelID string) (*ChannelSegments, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	timeline := s.channelTimeline[channelID]
+	ch, hasCh := s.channels[channelID]
+	if len(timeline) == 0 && !hasCh {
+		return nil, false
+	}
+
+	resp := &ChannelSegments{
+		ChannelID:       channelID,
+		SegmentDuration: 2.0,
+		Segments:        make([]SegmentInfo, 0, len(timeline)),
+	}
+	if hasCh {
+		resp.SourceType = ch.SourceType
+		resp.Live = ch.Live
+		resp.Epoch = ch.StartedAt
+		if ch.SegmentDuration > 0 {
+			resp.SegmentDuration = ch.SegmentDuration
+		}
+	}
+
+	for _, item := range timeline {
+		resp.Segments = append(resp.Segments, *item)
+	}
+	resp.TotalSegments = len(resp.Segments)
+	if len(resp.Segments) > 0 {
+		first := resp.Segments[0]
+		last := resp.Segments[len(resp.Segments)-1]
+		resp.WindowStartSec = first.MediaStartSec
+		resp.WindowEndSec = last.MediaStartSec + last.Duration
+	}
+	return resp, true
+}
+
+// MergeRemoteSegmentList merges segment metadata fetched via P2P from an origin/peer
+// so edge nodes that joined mid-broadcast know the full retained timeline for DVR.
+func (s *Store) MergeRemoteSegmentList(remote *ChannelSegments) {
+	if remote == nil || remote.ChannelID == "" || len(remote.Segments) == 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	existingMap := make(map[string]*SegmentInfo)
+	for _, item := range s.channelTimeline[remote.ChannelID] {
+		existingMap[item.Filename] = item
+	}
+	for _, item := range remote.Segments {
+		if _, ok := existingMap[item.Filename]; !ok {
+			cp := item
+			existingMap[item.Filename] = &cp
+		}
+	}
+	merged := make([]*SegmentInfo, 0, len(existingMap))
+	for _, item := range existingMap {
+		merged = append(merged, item)
+	}
+	sort.Slice(merged, func(i, j int) bool {
+		return merged[i].Seq < merged[j].Seq
+	})
+	s.channelTimeline[remote.ChannelID] = merged
+}
+
+func buildHLSPlaylist(entries []*SegmentInfo) string {
 	targetDur := 2
-	for _, seg := range window {
+	for _, seg := range entries {
 		if int(seg.Duration+0.99) > targetDur {
 			targetDur = int(seg.Duration + 0.99)
 		}
 	}
-	firstSeq := window[0].Seq
+	firstSeq := entries[0].Seq
 	var b strings.Builder
 	b.WriteString("#EXTM3U\n")
 	b.WriteString("#EXT-X-VERSION:3\n")
 	b.WriteString(fmt.Sprintf("#EXT-X-TARGETDURATION:%d\n", targetDur))
 	b.WriteString(fmt.Sprintf("#EXT-X-MEDIA-SEQUENCE:%d\n", firstSeq))
-	for _, seg := range window {
+	for _, seg := range entries {
 		dur := seg.Duration
 		if dur <= 0 {
 			dur = 2.0
 		}
 		b.WriteString(fmt.Sprintf("#EXTINF:%.3f,\n%s\n", dur, seg.Filename))
 	}
-	return b.String(), true
+	return b.String()
 }
 
 func (s *Store) ClearChannelStream(channelID string) {
@@ -534,8 +805,8 @@ func (s *Store) ClearChannelStream(channelID string) {
 	s.clearChannelSegmentsLocked(channelID)
 }
 
-// clearChannelSegmentsLocked drops every cached segment of a channel. Segment
-// filenames restart at seg_000000.ts for every new broadcast, so keeping the old
+// clearChannelSegmentsLocked drops every cached segment of a channel (RAM + disk + timeline).
+// Segment filenames restart at seg_000000.ts for every new broadcast, so keeping the old
 // ones would serve stale video for any filename the new stream has not produced yet.
 func (s *Store) clearChannelSegmentsLocked(channelID string) {
 	prefix := channelID + "/"
@@ -548,14 +819,9 @@ func (s *Store) clearChannelSegmentsLocked(channelID string) {
 		delete(s.lruMap, key)
 		s.cacheUsed -= int64(len(entry.seg.Data))
 	}
-	if s.cacheUsed < 0 {
-		s.cacheUsed = 0
-	}
 	delete(s.playlists, channelID)
-	delete(s.channelOrder, channelID)
-	if ch, ok := s.channels[channelID]; ok {
-		ch.LatestSeq = 0
-	}
+	delete(s.channelTimeline, channelID)
+	_ = os.RemoveAll(s.SegmentsDir(channelID))
 }
 
 func (s *Store) RecordP2PSent(n int64) {
@@ -604,11 +870,6 @@ func (s *Store) loadMeta() {
 		if ch.OriginNodeID == s.nodeID {
 			ch.Live = false
 			ch.SourceType = SourceIdle
-			// Edge nodes cannot own channels: a self-claimed record is a stale
-			// placeholder (old default room) that would mask the real origin's state.
-			if s.role == "edge" {
-				continue
-			}
 		}
 		s.channels[id] = ch
 	}

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Film, Radio, Settings, Shield, X } from 'lucide-react';
 import { getEndpointConfig, saveEndpointConfig } from '../config';
 
@@ -7,15 +7,73 @@ interface NavbarProps {
   onNavigate: (path: string) => void;
 }
 
+type ProbeState = 'checking' | 'online' | 'offline';
+
+function shortHost(rawUrl: string): string {
+  try {
+    const u = new URL(rawUrl);
+    return u.host;
+  } catch {
+    return rawUrl;
+  }
+}
+
 export function Navbar({ currentPath, onNavigate }: NavbarProps) {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [cfg, setCfg] = useState(() => getEndpointConfig());
+  const [sigStatus, setSigStatus] = useState<ProbeState>('checking');
+  const [backendStatus, setBackendStatus] = useState<ProbeState>('checking');
+  const [backendNodeId, setBackendNodeId] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    const probe = async () => {
+      const current = getEndpointConfig();
+      const checkSignaling = fetch(`${current.signalingUrl}/health`, {
+        signal: AbortSignal.timeout(3000),
+      })
+        .then((r) => (r.ok ? ('online' as const) : ('offline' as const)))
+        .catch(() => 'offline' as const);
+
+      const checkBackend = fetch(`${current.fallbackBackendUrl}/health`, {
+        signal: AbortSignal.timeout(3000),
+      })
+        .then(async (r) => {
+          if (!r.ok) return { state: 'offline' as const, nodeId: null };
+          const data = (await r.json().catch(() => null)) as { nodeId?: string } | null;
+          return { state: 'online' as const, nodeId: data?.nodeId ?? null };
+        })
+        .catch(() => ({ state: 'offline' as const, nodeId: null }));
+
+      const [sig, back] = await Promise.all([checkSignaling, checkBackend]);
+      if (!active) return;
+      setSigStatus(sig);
+      setBackendStatus(back.state);
+      setBackendNodeId(back.nodeId);
+    };
+
+    void probe();
+    const timer = window.setInterval(() => void probe(), 15_000);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, []);
 
   const handleSave = () => {
     saveEndpointConfig(cfg);
     setSettingsOpen(false);
     window.location.reload();
   };
+
+  const dotClass = (state: ProbeState) =>
+    state === 'online'
+      ? 'bg-emerald-400'
+      : state === 'offline'
+        ? 'bg-rose-400'
+        : 'bg-amber-400 animate-pulse';
+
+  const currentCfg = getEndpointConfig();
 
   return (
     <>
@@ -59,16 +117,42 @@ export function Navbar({ currentPath, onNavigate }: NavbarProps) {
             </button>
           </nav>
 
-          <button
-            onClick={() => {
-              setCfg(getEndpointConfig());
-              setSettingsOpen(true);
-            }}
-            className="order-2 ml-auto flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-300 hover:border-zinc-700 hover:text-white transition-colors cursor-pointer sm:order-3"
-          >
-            <Settings className="h-3.5 w-3.5 shrink-0" />
-            节点配置
-          </button>
+          <div className="order-2 ml-auto flex shrink-0 items-center gap-2 sm:order-3">
+            <button
+              onClick={() => {
+                setCfg(getEndpointConfig());
+                setSettingsOpen(true);
+              }}
+              title={`信令端点: ${currentCfg.signalingUrl}\n后端端点: ${currentCfg.fallbackBackendUrl}`}
+              className="hidden md:flex items-center gap-2.5 whitespace-nowrap rounded-lg border border-zinc-800/90 bg-zinc-900/80 px-2.5 py-1 text-[11px] text-zinc-300 hover:border-zinc-700 transition-colors cursor-pointer"
+            >
+              <span className="flex items-center gap-1.5">
+                <span className={`h-1.5 w-1.5 rounded-full ${dotClass(sigStatus)}`} />
+                <span className="text-zinc-500">信令</span>
+                <span className="font-mono text-zinc-200">{shortHost(currentCfg.signalingUrl)}</span>
+              </span>
+              <span className="text-zinc-700">|</span>
+              <span className="flex items-center gap-1.5">
+                <span className={`h-1.5 w-1.5 rounded-full ${dotClass(backendStatus)}`} />
+                <span className="text-zinc-500">后端</span>
+                <span className="font-mono text-zinc-200">
+                  {backendNodeId ? `${backendNodeId}@` : ''}
+                  {shortHost(currentCfg.fallbackBackendUrl)}
+                </span>
+              </span>
+            </button>
+
+            <button
+              onClick={() => {
+                setCfg(getEndpointConfig());
+                setSettingsOpen(true);
+              }}
+              className="flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-300 hover:border-zinc-700 hover:text-white transition-colors cursor-pointer"
+            >
+              <Settings className="h-3.5 w-3.5 shrink-0" />
+              节点配置
+            </button>
+          </div>
         </div>
       </header>
 

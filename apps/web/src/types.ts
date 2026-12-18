@@ -1,5 +1,7 @@
 export type SourceType = 'idle' | 'vod_live' | 'rtmp' | 'srt' | 'http_push';
 
+export type PlaybackMode = 'live' | 'from-start';
+
 export interface Channel {
   id: string;
   name: string;
@@ -13,6 +15,35 @@ export interface Channel {
   updatedAt: number;
   latestSeq: number;
   segmentDuration: number;
+}
+
+export interface SegmentResource {
+  filename: string;
+  seq: number;
+  duration: number;
+  size: number;
+  mediaStartSec: number;
+  createdAt: number;
+}
+
+export interface ChannelSegmentsResponse {
+  channelId: string;
+  sourceType: SourceType;
+  live: boolean;
+  epoch: number;
+  segmentDuration: number;
+  windowStartSec: number;
+  windowEndSec: number;
+  totalSegments: number;
+  segments: SegmentResource[];
+}
+
+export interface PrefetchStatus {
+  active: boolean;
+  totalSegments: number;
+  cachedSegments: number;
+  windowCached: number;
+  windowSize: number;
 }
 
 export interface NodeStats {
@@ -78,6 +109,8 @@ export interface ChatMessage {
   text: string;
   danmaku: boolean;
   timestamp: number;
+  epoch?: number;
+  mediaTimeSec?: number;
 }
 
 export interface RoomSwarmStats {
@@ -91,6 +124,7 @@ export interface RoomSwarmStats {
 export interface LocalP2PStats {
   peerId: string;
   signalingConnected: boolean;
+  signalingEndpoint: string;
   viewerCount: number;
   connectedPeers: { peerId: string; nickname: string; state: string; chunksShared: number }[];
   p2pDownloadedBytes: number;

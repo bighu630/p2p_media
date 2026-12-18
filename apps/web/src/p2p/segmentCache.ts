@@ -2,7 +2,7 @@ export class SegmentCache {
   private map = new Map<string, ArrayBuffer>();
   private totalBytes = 0;
 
-  constructor(private readonly maxBytes = 64 * 1024 * 1024) {}
+  constructor(private readonly maxBytes = 192 * 1024 * 1024) {}
 
   get(segmentId: string): ArrayBuffer | undefined {
     const buf = this.map.get(segmentId);
