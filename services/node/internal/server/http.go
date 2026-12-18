@@ -83,6 +83,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/admin/channels/{channel}/ingest/srt", s.withAdminAuth(s.handleAdminStartSRT))
 	s.mux.HandleFunc("POST /api/v1/admin/channels/{channel}/stop", s.withAdminAuth(s.handleAdminStopChannel))
 	s.mux.HandleFunc("POST /api/v1/admin/peers/connect", s.withAdminAuth(s.handleAdminConnectPeer))
+	s.mux.HandleFunc("GET /api/v1/admin/schedules", s.withAdminAuth(s.handleAdminListSchedules))
+	s.mux.HandleFunc("POST /api/v1/admin/schedules", s.withAdminAuth(s.handleAdminCreateSchedule))
+	s.mux.HandleFunc("DELETE /api/v1/admin/schedules/{scheduleId}", s.withAdminAuth(s.handleAdminDeleteSchedule))
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -550,6 +553,90 @@ func (s *Server) handleAdminConnectPeer(w http.ResponseWriter, r *http.Request) 
 		"connected": body.PeerURL,
 		"peers":     s.mesh.ListPeers(),
 	})
+}
+
+func (s *Server) handleAdminListSchedules(w http.ResponseWriter, r *http.Request) {
+	channelID := strings.TrimSpace(r.URL.Query().Get("channelId"))
+	writeJSON(w, http.StatusOK, map[string]any{
+		"schedules": s.store.ListSchedules(channelID),
+		"serverNow": time.Now().UnixMilli(),
+	})
+}
+
+func (s *Server) handleAdminCreateSchedule(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ChannelID  string           `json:"channelId"`
+		Title      string           `json:"title"`
+		SourceType media.SourceType `json:"sourceType"`
+		AssetID    string           `json:"assetId"`
+		Loop       bool             `json:"loop"`
+		Transcode  bool             `json:"transcode"`
+		Port       int              `json:"port"`
+		StartAt    int64            `json:"startAt"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&body); err != nil {
+		http.Error(w, "invalid JSON", http.StatusBadRequest)
+		return
+	}
+	body.ChannelID = strings.TrimSpace(body.ChannelID)
+	if body.ChannelID == "" {
+		http.Error(w, "channelId is required", http.StatusBadRequest)
+		return
+	}
+	if _, ok := s.store.GetChannel(body.ChannelID); !ok {
+		http.Error(w, "channel not found", http.StatusNotFound)
+		return
+	}
+	if body.StartAt <= time.Now().UnixMilli()-5000 {
+		http.Error(w, "startAt must be in the future", http.StatusBadRequest)
+		return
+	}
+
+	var assetName string
+	switch body.SourceType {
+	case media.SourceVODLive:
+		asset, ok := s.store.GetAsset(body.AssetID)
+		if !ok {
+			http.Error(w, "asset not found on this node", http.StatusNotFound)
+			return
+		}
+		assetName = asset.OriginalName
+	case media.SourceRTMP, media.SourceSRT:
+		// valid live ingest schedule
+	default:
+		http.Error(w, "sourceType must be vod_live, rtmp, or srt", http.StatusBadRequest)
+		return
+	}
+
+	sc, updatedCh := s.store.AddSchedule(&media.Schedule{
+		ChannelID:  body.ChannelID,
+		Title:      strings.TrimSpace(body.Title),
+		SourceType: body.SourceType,
+		AssetID:    body.AssetID,
+		AssetName:  assetName,
+		Loop:       body.Loop,
+		Transcode:  body.Transcode,
+		Port:       body.Port,
+		StartAt:    body.StartAt,
+		Status:     media.SchedulePending,
+	})
+	if updatedCh != nil {
+		s.mesh.AnnounceChannel(updatedCh)
+	}
+	writeJSON(w, http.StatusCreated, sc)
+}
+
+func (s *Server) handleAdminDeleteSchedule(w http.ResponseWriter, r *http.Request) {
+	schedID := r.PathValue("scheduleId")
+	_, updatedCh, ok := s.store.DeleteSchedule(schedID)
+	if !ok {
+		http.Error(w, "schedule not found", http.StatusNotFound)
+		return
+	}
+	if updatedCh != nil {
+		s.mesh.AnnounceChannel(updatedCh)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": schedID})
 }
 
 func (s *Server) withAdminAuth(next http.HandlerFunc) http.HandlerFunc {

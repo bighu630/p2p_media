@@ -1,5 +1,5 @@
 import { getEndpointConfig } from '../config';
-import type { BackendNode, Channel, ChannelSegmentsResponse, ChatMessage, IngestJob, NodeStats, VideoAsset } from '../types';
+import type { BackendNode, Channel, ChannelSegmentsResponse, ChatMessage, IngestJob, NodeStats, Schedule, SourceType, VideoAsset } from '../types';
 
 export interface ChannelsDiscoveryResult {
   channels: Channel[];
@@ -223,6 +223,34 @@ export class AdminClient {
       body: JSON.stringify({ peerUrl }),
     });
   }
+
+  listSchedules(channelId?: string) {
+    const qs = channelId ? `?channelId=${encodeURIComponent(channelId)}` : '';
+    return this.request<{ schedules: Schedule[]; serverNow: number }>(`/api/v1/admin/schedules${qs}`);
+  }
+
+  createSchedule(input: {
+    channelId: string;
+    title?: string;
+    sourceType: SourceType;
+    assetId?: string;
+    loop?: boolean;
+    transcode?: boolean;
+    port?: number;
+    startAt: number;
+  }) {
+    return this.request<Schedule>('/api/v1/admin/schedules', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(input),
+    });
+  }
+
+  deleteSchedule(scheduleId: string) {
+    return this.request<{ deleted: string }>(`/api/v1/admin/schedules/${encodeURIComponent(scheduleId)}`, {
+      method: 'DELETE',
+    });
+  }
 }
 
 export function formatBytes(bytes: number): string {
@@ -295,4 +323,31 @@ export function formatMediaTime(sec: number): string {
   const mm = String(m).padStart(2, '0');
   const ss = String(s).padStart(2, '0');
   return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
+}
+
+export function formatCountdown(targetMs: number, nowMs = Date.now()): string {
+  const diffSec = Math.max(0, Math.ceil((targetMs - nowMs) / 1000));
+  if (diffSec <= 0) return '即将开播';
+  const days = Math.floor(diffSec / 86400);
+  const hours = Math.floor((diffSec % 86400) / 3600);
+  const mins = Math.floor((diffSec % 3600) / 60);
+  const secs = diffSec % 60;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  if (days > 0) return `${days}天 ${pad(hours)}:${pad(mins)}:${pad(secs)}`;
+  if (hours > 0) return `${pad(hours)}:${pad(mins)}:${pad(secs)}`;
+  return `${pad(mins)}:${pad(secs)}`;
+}
+
+export function formatScheduleTime(tsMs: number): string {
+  const d = new Date(tsMs);
+  if (Number.isNaN(d.getTime())) return '—';
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const now = new Date();
+  const sameDay =
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate();
+  const timePart = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  if (sameDay) return `今天 ${timePart}`;
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${timePart}`;
 }

@@ -32,37 +32,90 @@ const (
 	MaxVODSegments = 14400
 )
 
+type ScheduleStatus string
+
+const (
+	SchedulePending   ScheduleStatus = "pending"
+	ScheduleTriggered ScheduleStatus = "triggered"
+	ScheduleFailed    ScheduleStatus = "failed"
+)
+
+type ScheduleSummary struct {
+	ID         string     `json:"id"`
+	Title      string     `json:"title,omitempty"`
+	SourceType SourceType `json:"sourceType"`
+	AssetName  string     `json:"assetName,omitempty"`
+	StartAt    int64      `json:"startAt"`
+}
+
+type Schedule struct {
+	ID          string         `json:"id"`
+	ChannelID   string         `json:"channelId"`
+	Title       string         `json:"title,omitempty"`
+	SourceType  SourceType     `json:"sourceType"`
+	AssetID     string         `json:"assetId,omitempty"`
+	AssetName   string         `json:"assetName,omitempty"`
+	Loop        bool           `json:"loop"`
+	Transcode   bool           `json:"transcode"`
+	Port        int            `json:"port,omitempty"`
+	StartAt     int64          `json:"startAt"`
+	Status      ScheduleStatus `json:"status"`
+	Error       string         `json:"error,omitempty"`
+	CreatedAt   int64          `json:"createdAt"`
+	TriggeredAt int64          `json:"triggeredAt,omitempty"`
+}
+
+func (sc *Schedule) Summary() *ScheduleSummary {
+	if sc == nil {
+		return nil
+	}
+	return &ScheduleSummary{
+		ID:         sc.ID,
+		Title:      sc.Title,
+		SourceType: sc.SourceType,
+		AssetName:  sc.AssetName,
+		StartAt:    sc.StartAt,
+	}
+}
+
 type Channel struct {
-	ID              string     `json:"id"`
-	Name            string     `json:"name"`
-	Description     string     `json:"description"`
-	SourceType      SourceType `json:"sourceType"`
-	Live            bool       `json:"live"`
-	OriginNodeID    string     `json:"originNodeId"`
-	CurrentAssetID  string     `json:"currentAssetId,omitempty"`
-	StreamKey       string     `json:"streamKey,omitempty"`
-	StartedAt       int64      `json:"startedAt,omitempty"`
-	UpdatedAt       int64      `json:"updatedAt"`
-	LatestSeq       int64      `json:"latestSeq"`
-	SegmentDuration float64    `json:"segmentDuration"`
+	ID              string           `json:"id"`
+	Name            string           `json:"name"`
+	Description     string           `json:"description"`
+	SourceType      SourceType       `json:"sourceType"`
+	Live            bool             `json:"live"`
+	OriginNodeID    string           `json:"originNodeId"`
+	CurrentAssetID  string           `json:"currentAssetId,omitempty"`
+	StreamKey       string           `json:"streamKey,omitempty"`
+	StartedAt       int64            `json:"startedAt,omitempty"`
+	UpdatedAt       int64            `json:"updatedAt"`
+	LatestSeq       int64            `json:"latestSeq"`
+	SegmentDuration float64          `json:"segmentDuration"`
+	NextSchedule    *ScheduleSummary `json:"nextSchedule,omitempty"`
 }
 
 // PublicChannel hides the sensitive StreamKey for viewer-facing endpoints.
 type PublicChannel struct {
-	ID              string     `json:"id"`
-	Name            string     `json:"name"`
-	Description     string     `json:"description"`
-	SourceType      SourceType `json:"sourceType"`
-	Live            bool       `json:"live"`
-	OriginNodeID    string     `json:"originNodeId"`
-	CurrentAssetID  string     `json:"currentAssetId,omitempty"`
-	StartedAt       int64      `json:"startedAt,omitempty"`
-	UpdatedAt       int64      `json:"updatedAt"`
-	LatestSeq       int64      `json:"latestSeq"`
-	SegmentDuration float64    `json:"segmentDuration"`
+	ID              string           `json:"id"`
+	Name            string           `json:"name"`
+	Description     string           `json:"description"`
+	SourceType      SourceType       `json:"sourceType"`
+	Live            bool             `json:"live"`
+	OriginNodeID    string           `json:"originNodeId"`
+	CurrentAssetID  string           `json:"currentAssetId,omitempty"`
+	StartedAt       int64            `json:"startedAt,omitempty"`
+	UpdatedAt       int64            `json:"updatedAt"`
+	LatestSeq       int64            `json:"latestSeq"`
+	SegmentDuration float64          `json:"segmentDuration"`
+	NextSchedule    *ScheduleSummary `json:"nextSchedule,omitempty"`
 }
 
 func (c *Channel) Public() PublicChannel {
+	var next *ScheduleSummary
+	if c.NextSchedule != nil {
+		cp := *c.NextSchedule
+		next = &cp
+	}
 	return PublicChannel{
 		ID:              c.ID,
 		Name:            c.Name,
@@ -75,6 +128,7 @@ func (c *Channel) Public() PublicChannel {
 		UpdatedAt:       c.UpdatedAt,
 		LatestSeq:       c.LatestSeq,
 		SegmentDuration: c.SegmentDuration,
+		NextSchedule:    next,
 	}
 }
 
@@ -156,8 +210,9 @@ type playlistRecord struct {
 }
 
 type persistedMeta struct {
-	Channels map[string]*Channel `json:"channels"`
-	Assets   map[string]*Asset   `json:"assets"`
+	Channels  map[string]*Channel  `json:"channels"`
+	Assets    map[string]*Asset    `json:"assets"`
+	Schedules map[string]*Schedule `json:"schedules,omitempty"`
 }
 
 type Store struct {
@@ -171,6 +226,7 @@ type Store struct {
 
 	channels        map[string]*Channel
 	assets          map[string]*Asset
+	schedules       map[string]*Schedule
 	playlists       map[string]*playlistRecord
 	channelTimeline  map[string][]*SegmentInfo // full retained timeline (10m live / full VOD)
 	lastViewerAccess map[string]int64          // channelID -> last viewer request timestamp (ms)
@@ -213,6 +269,7 @@ func NewStore(nodeID, role, dataDir string, maxCacheMB int) (*Store, error) {
 		liveWindowSec:   DefaultLiveWindowSec,
 		channels:        make(map[string]*Channel),
 		assets:          make(map[string]*Asset),
+		schedules:       make(map[string]*Schedule),
 		playlists:       make(map[string]*playlistRecord),
 		channelTimeline:  make(map[string][]*SegmentInfo),
 		lastViewerAccess: make(map[string]int64),
@@ -337,8 +394,10 @@ func (s *Store) PutChannel(ch *Channel) *Channel {
 
 	copied := *ch
 	s.channels[ch.ID] = &copied
+	s.refreshChannelNextScheduleLocked(ch.ID)
+	out := *s.channels[ch.ID]
 	_ = s.saveMetaLocked()
-	return &copied
+	return &out
 }
 
 // MergeRemoteChannel updates local view of a channel learned via backend P2P gossip.
@@ -488,6 +547,158 @@ func (s *Store) DeleteAsset(id string) (*Asset, bool) {
 	delete(s.assets, id)
 	_ = s.saveMetaLocked()
 	return a, true
+}
+
+func (s *Store) AddSchedule(sc *Schedule) (*Schedule, *Channel) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if sc.ID == "" {
+		sc.ID = "sched-" + randomHex(5)
+	}
+	if sc.CreatedAt == 0 {
+		sc.CreatedAt = time.Now().UnixMilli()
+	}
+	if sc.Status == "" {
+		sc.Status = SchedulePending
+	}
+	cp := *sc
+	s.schedules[cp.ID] = &cp
+	s.refreshChannelNextScheduleLocked(cp.ChannelID)
+	_ = s.saveMetaLocked()
+
+	var updatedCh *Channel
+	if ch, ok := s.channels[cp.ChannelID]; ok {
+		chCopy := *ch
+		updatedCh = &chCopy
+	}
+	return &cp, updatedCh
+}
+
+func (s *Store) GetSchedule(id string) (*Schedule, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	sc, ok := s.schedules[id]
+	if !ok {
+		return nil, false
+	}
+	cp := *sc
+	return &cp, true
+}
+
+func (s *Store) ListSchedules(channelID string) []*Schedule {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]*Schedule, 0, len(s.schedules))
+	for _, sc := range s.schedules {
+		if channelID != "" && sc.ChannelID != channelID {
+			continue
+		}
+		cp := *sc
+		out = append(out, &cp)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		pi := out[i].Status == SchedulePending
+		pj := out[j].Status == SchedulePending
+		if pi != pj {
+			return pi
+		}
+		if pi {
+			return out[i].StartAt < out[j].StartAt
+		}
+		return out[i].StartAt > out[j].StartAt
+	})
+	return out
+}
+
+func (s *Store) DeleteSchedule(id string) (*Schedule, *Channel, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sc, ok := s.schedules[id]
+	if !ok {
+		return nil, nil, false
+	}
+	delete(s.schedules, id)
+	s.refreshChannelNextScheduleLocked(sc.ChannelID)
+	_ = s.saveMetaLocked()
+
+	var updatedCh *Channel
+	if ch, exists := s.channels[sc.ChannelID]; exists {
+		chCopy := *ch
+		updatedCh = &chCopy
+	}
+	cp := *sc
+	return &cp, updatedCh, true
+}
+
+func (s *Store) ListDueSchedules(nowMs int64) []*Schedule {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var due []*Schedule
+	for _, sc := range s.schedules {
+		if sc.Status == SchedulePending && sc.StartAt <= nowMs {
+			cp := *sc
+			due = append(due, &cp)
+		}
+	}
+	sort.Slice(due, func(i, j int) bool {
+		return due[i].StartAt < due[j].StartAt
+	})
+	return due
+}
+
+func (s *Store) UpdateScheduleResult(id string, status ScheduleStatus, errMsg string) (*Schedule, *Channel) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sc, ok := s.schedules[id]
+	if !ok {
+		return nil, nil
+	}
+	sc.Status = status
+	sc.Error = errMsg
+	if status == ScheduleTriggered {
+		sc.TriggeredAt = time.Now().UnixMilli()
+	}
+	s.refreshChannelNextScheduleLocked(sc.ChannelID)
+	_ = s.saveMetaLocked()
+
+	var updatedCh *Channel
+	if ch, exists := s.channels[sc.ChannelID]; exists {
+		chCopy := *ch
+		updatedCh = &chCopy
+	}
+	cp := *sc
+	return &cp, updatedCh
+}
+
+func (s *Store) refreshChannelNextScheduleLocked(channelID string) {
+	ch, ok := s.channels[channelID]
+	if !ok {
+		return
+	}
+	var earliest *Schedule
+	for _, sc := range s.schedules {
+		if sc.ChannelID != channelID || sc.Status != SchedulePending {
+			continue
+		}
+		if earliest == nil || sc.StartAt < earliest.StartAt {
+			earliest = sc
+		}
+	}
+	prevID := ""
+	if ch.NextSchedule != nil {
+		prevID = ch.NextSchedule.ID
+	}
+	nextID := ""
+	if earliest != nil {
+		ch.NextSchedule = earliest.Summary()
+		nextID = earliest.ID
+	} else {
+		ch.NextSchedule = nil
+	}
+	if prevID != nextID {
+		ch.UpdatedAt = time.Now().UnixMilli()
+	}
 }
 
 func segmentKey(channelID, filename string) string {
@@ -1002,12 +1213,19 @@ func (s *Store) loadMeta() {
 			s.assets[id] = a
 		}
 	}
+	for id, sc := range meta.Schedules {
+		s.schedules[id] = sc
+	}
+	for chID := range s.channels {
+		s.refreshChannelNextScheduleLocked(chID)
+	}
 }
 
 func (s *Store) saveMetaLocked() error {
 	meta := persistedMeta{
-		Channels: s.channels,
-		Assets:   s.assets,
+		Channels:  s.channels,
+		Assets:    s.assets,
+		Schedules: s.schedules,
 	}
 	raw, err := json.MarshalIndent(meta, "", "  ")
 	if err != nil {

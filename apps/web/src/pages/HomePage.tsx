@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
-import { Film, Globe, Network, Play, Radio, RefreshCw, Server, Shield } from 'lucide-react';
-import { discoverCluster, formatBytes, type ChannelsDiscoveryResult } from '../lib/api';
+import { Clock, Film, Globe, Network, Play, Radio, RefreshCw, Server, Shield } from 'lucide-react';
+import { discoverCluster, formatBytes, formatCountdown, formatScheduleTime, type ChannelsDiscoveryResult } from '../lib/api';
 
 interface HomePageProps {
   onNavigate: (path: string) => void;
@@ -9,6 +9,7 @@ interface HomePageProps {
 export function HomePage({ onNavigate }: HomePageProps) {
   const [data, setData] = useState<ChannelsDiscoveryResult | null>(null);
   const [loading, setLoading] = useState(true);
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
   const load = async () => {
     setLoading(true);
@@ -22,6 +23,13 @@ export function HomePage({ onNavigate }: HomePageProps) {
     const timer = window.setInterval(() => void load(), 8000);
     return () => clearInterval(timer);
   }, []);
+
+  const hasScheduled = Boolean(data?.channels.some((c) => c.nextSchedule));
+  useEffect(() => {
+    if (!hasScheduled) return;
+    const t = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, [hasScheduled]);
 
   const liveCount = data?.channels.filter((c) => c.live).length ?? 0;
 
@@ -136,6 +144,11 @@ export function HomePage({ onNavigate }: HomePageProps) {
                         <span className="h-1.5 w-1.5 rounded-full bg-rose-400 animate-pulse" />
                         直播中 · {ch.sourceType.toUpperCase()}
                       </span>
+                    ) : ch.nextSchedule ? (
+                      <span className="inline-flex items-center gap-1 rounded-full border border-amber-500/30 bg-amber-500/15 px-2.5 py-0.5 text-xs font-medium text-amber-300">
+                        <Clock className="h-3 w-3" />
+                        定时 {formatCountdown(ch.nextSchedule.startAt, nowMs)}
+                      </span>
                     ) : (
                       <span className="rounded-full bg-zinc-800 px-2.5 py-0.5 text-xs text-zinc-400">
                         待开播
@@ -151,6 +164,19 @@ export function HomePage({ onNavigate }: HomePageProps) {
                       {ch.description || 'P2P 分布式同步直播放映厅'}
                     </p>
                   </div>
+
+                  {ch.nextSchedule && (
+                    <div className="rounded-xl border border-amber-500/20 bg-amber-500/[0.08] px-3 py-2 text-[11px] text-amber-200/90">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="truncate font-medium">
+                          预告：{ch.nextSchedule.title || ch.nextSchedule.assetName || `${ch.nextSchedule.sourceType.toUpperCase()} 直播`}
+                        </span>
+                        <span className="shrink-0 font-mono text-amber-300">
+                          {formatScheduleTime(ch.nextSchedule.startAt)}
+                        </span>
+                      </div>
+                    </div>
+                  )}
                 </div>
 
                 <div className="mt-5 flex items-center justify-between border-t border-zinc-800/80 pt-3 text-xs">

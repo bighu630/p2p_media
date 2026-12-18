@@ -4,6 +4,14 @@ export interface Env {
   ADMIN_TOKEN: string;
 }
 
+export interface ScheduleSummary {
+  id: string;
+  title?: string;
+  sourceType: 'idle' | 'vod_live' | 'rtmp' | 'srt' | 'http_push';
+  assetName?: string;
+  startAt: number;
+}
+
 export interface PublicChannel {
   id: string;
   name: string;
@@ -16,6 +24,7 @@ export interface PublicChannel {
   updatedAt: number;
   latestSeq: number;
   segmentDuration: number;
+  nextSchedule?: ScheduleSummary;
 }
 
 export interface NodeStats {

@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import Hls from 'hls.js';
-import { History, Loader2, MessageSquare, Radio, RefreshCw, RotateCcw } from 'lucide-react';
-import { fetchChannelSegments, fetchTimelineDanmaku, formatMediaTime } from '../lib/api';
-import type { ChatMessage, PlaybackMode, PrefetchStatus } from '../types';
+import { Clock, History, Loader2, MessageSquare, Radio, RefreshCw, RotateCcw } from 'lucide-react';
+import { fetchChannelSegments, fetchTimelineDanmaku, formatCountdown, formatMediaTime, formatScheduleTime } from '../lib/api';
+import type { ChatMessage, PlaybackMode, PrefetchStatus, ScheduleSummary } from '../types';
 import type { P2PEngine } from '../p2p/p2pEngine';
 import { createHlsP2PLoader } from '../p2p/hlsP2pLoader';
 import { SegmentPrefetcher } from '../p2p/prefetcher';
@@ -27,6 +27,7 @@ interface VideoPlayerProps {
   p2pEngine: P2PEngine | null;
   incomingDanmaku: ChatMessage | null;
   isLive: boolean;
+  nextSchedule?: ScheduleSummary;
   onMediaTimeChange?: (mediaTimeSec: number) => void;
 }
 
@@ -38,6 +39,7 @@ export function VideoPlayer({
   p2pEngine,
   incomingDanmaku,
   isLive,
+  nextSchedule,
   onMediaTimeChange,
 }: VideoPlayerProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -82,9 +84,18 @@ export function VideoPlayer({
 
   const [danmakus, setDanmakus] = useState<DanmakuBubble[]>([]);
   const [reloadNonce, setReloadNonce] = useState(0);
+  const [countdownNow, setCountdownNow] = useState(() => Date.now());
   // Only increments when admin genuinely switches to a DIFFERENT broadcast epoch
   // (ignoring the initial undefined -> epoch hydration right after page load).
   const [sourceSwitchNonce, setSourceSwitchNonce] = useState(0);
+
+  // Tick 1s clock while waiting for a scheduled broadcast
+  useEffect(() => {
+    if (!nextSchedule || isLive) return;
+    setCountdownNow(Date.now());
+    const t = window.setInterval(() => setCountdownNow(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, [nextSchedule?.id, nextSchedule?.startAt, isLive]);
 
   // Reset session state only when switching to a different channel
   useEffect(() => {
@@ -531,23 +542,47 @@ export function VideoPlayer({
         {/* Full-Screen Initial / Room-Offline Overlay */}
         {showBlockingOverlay && (
           <div className="absolute inset-0 flex flex-col items-center justify-center bg-zinc-950/85 p-6 text-center backdrop-blur-xs">
-            <Radio
-              className={`mb-3 h-10 w-10 ${
-                status === 'loading' ? 'animate-pulse text-indigo-400' : 'text-zinc-500'
-              }`}
-            />
-            <p className="text-base font-semibold text-white">
-              {status === 'loading'
-                ? mode === 'from-start'
-                  ? '正在拉取历史分片列表并启动 P2P 并发预取...'
-                  : '正在连接分布式 P2P 直播流...'
-                : isLive
-                  ? '流正在缓冲或暂时不可达'
-                  : '当前放映厅尚未开播'}
-            </p>
-            <p className="mt-1 max-w-md text-xs text-zinc-400">
-              管理员可在「管理后台」上传影片启动实时直播，或通过 RTMP / SRT / HTTP 协议推流到任意后端节点。
-            </p>
+            {!isLive && nextSchedule ? (
+              <div className="space-y-2">
+                <div className="inline-flex items-center gap-1.5 rounded-full border border-amber-500/30 bg-amber-500/15 px-3 py-1 text-xs font-medium text-amber-300">
+                  <Clock className="h-3.5 w-3.5" />
+                  定时开播预告 · {formatScheduleTime(nextSchedule.startAt)}
+                </div>
+                <p className="text-base font-semibold text-white">
+                  {nextSchedule.title ||
+                    nextSchedule.assetName ||
+                    `${nextSchedule.sourceType.toUpperCase()} 直播`}
+                </p>
+                <div className="font-mono text-3xl font-bold tracking-wider text-amber-300">
+                  {formatCountdown(nextSchedule.startAt, countdownNow)}
+                </div>
+                <p className="max-w-md text-xs text-zinc-400">
+                  {nextSchedule.sourceType === 'vod_live'
+                    ? '到达开播时间后将自动播放预设影片并接入 P2P 观影网络，无需刷新页面。'
+                    : `到达开播时间后将自动开启 ${nextSchedule.sourceType.toUpperCase()} 直播流接收，推流接入后自动起播。`}
+                </p>
+              </div>
+            ) : (
+              <>
+                <Radio
+                  className={`mb-3 h-10 w-10 ${
+                    status === 'loading' ? 'animate-pulse text-indigo-400' : 'text-zinc-500'
+                  }`}
+                />
+                <p className="text-base font-semibold text-white">
+                  {status === 'loading'
+                    ? mode === 'from-start'
+                      ? '正在拉取历史分片列表并启动 P2P 并发预取...'
+                      : '正在连接分布式 P2P 直播流...'
+                    : isLive
+                      ? '流正在缓冲或暂时不可达'
+                      : '当前放映厅尚未开播'}
+                </p>
+                <p className="mt-1 max-w-md text-xs text-zinc-400">
+                  管理员可在「管理后台」上传影片启动实时直播，或通过 RTMP / SRT / HTTP 协议推流到任意后端节点。
+                </p>
+              </>
+            )}
             <button
               onClick={() => setReloadNonce((n) => n + 1)}
               className="mt-4 flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-medium text-white hover:bg-indigo-500 cursor-pointer"

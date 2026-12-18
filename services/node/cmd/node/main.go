@@ -27,6 +27,7 @@ func main() {
 
 	mesh := p2p.NewMesh(cfg, store)
 	ingMgr := ingest.NewManager(cfg, store, mesh)
+	scheduler := ingest.NewScheduler(store, ingMgr, mesh)
 	reporter := signaling.NewReporter(cfg, store, mesh, ingMgr)
 	srv := server.New(cfg, store, mesh, ingMgr)
 
@@ -34,6 +35,7 @@ func main() {
 	defer cancel()
 
 	mesh.Start(ctx)
+	scheduler.Start(ctx)
 	reporter.Start(ctx)
 
 	httpServer := &http.Server{

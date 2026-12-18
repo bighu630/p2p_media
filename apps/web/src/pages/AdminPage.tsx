@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
+  CalendarClock,
   Check,
+  Clock,
   Copy,
   Film,
   KeyRound,
@@ -15,8 +17,14 @@ import {
   Upload,
 } from 'lucide-react';
 import { getEndpointConfig } from '../config';
-import { AdminClient, discoverCluster, formatBytes } from '../lib/api';
-import type { BackendNode, Channel, IngestJob, NodeStats, VideoAsset } from '../types';
+import { AdminClient, discoverCluster, formatBytes, formatCountdown, formatScheduleTime } from '../lib/api';
+import type { BackendNode, Channel, IngestJob, NodeStats, Schedule, VideoAsset } from '../types';
+
+function toLocalDateTimeInput(tsMs: number): string {
+  const d = new Date(tsMs);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
 
 interface AdminPageProps {
   onNavigate: (path: string) => void;
@@ -40,6 +48,8 @@ export function AdminPage({ onNavigate }: AdminPageProps) {
   const [channels, setChannels] = useState<Channel[]>([]);
   const [assets, setAssets] = useState<VideoAsset[]>([]);
   const [jobs, setJobs] = useState<IngestJob[]>([]);
+  const [schedules, setSchedules] = useState<Schedule[]>([]);
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const [clusterInfo, setClusterInfo] = useState<{
     self: BackendNode['peers'][number];
     ffmpegAvailable: boolean;
@@ -59,6 +69,15 @@ export function AdminPage({ onNavigate }: AdminPageProps) {
   const [transcodeVod, setTranscodeVod] = useState(false);
   const [transcodeLive, setTranscodeLive] = useState(false);
   const [peerUrlInput, setPeerUrlInput] = useState('');
+
+  // Scheduled broadcast form state
+  const [schedSourceType, setSchedSourceType] = useState<'vod_live' | 'rtmp' | 'srt'>('vod_live');
+  const [schedAssetId, setSchedAssetId] = useState('');
+  const [schedTitle, setSchedTitle] = useState('');
+  const [schedStartInput, setSchedStartInput] = useState(() => toLocalDateTimeInput(Date.now() + 10 * 60_000));
+  const [schedLoop, setSchedLoop] = useState(true);
+  const [schedTranscode, setSchedTranscode] = useState(false);
+  const [schedScope, setSchedScope] = useState<'channel' | 'all'>('channel');
 
   const [notice, setNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [loading, setLoading] = useState(false);
@@ -80,6 +99,7 @@ export function AdminPage({ onNavigate }: AdminPageProps) {
     setChannels([]);
     setAssets([]);
     setJobs([]);
+    setSchedules([]);
     setClusterInfo(null);
     setDiscoveredNodes([]);
   };
@@ -167,10 +187,11 @@ export function AdminPage({ onNavigate }: AdminPageProps) {
     }
 
     try {
-      const [cl, chRes, assetRes] = await Promise.all([
+      const [cl, chRes, assetRes, schedRes] = await Promise.all([
         client.getCluster(),
         client.listChannels(),
         client.listAssets(),
+        client.listSchedules().catch(() => ({ schedules: [] as Schedule[], serverNow: Date.now() })),
       ]);
       setClusterInfo({
         self: cl.self,
@@ -183,6 +204,7 @@ export function AdminPage({ onNavigate }: AdminPageProps) {
       setJobs(cl.jobs || []);
       setChannels(chRes.channels || []);
       setAssets(assetRes.assets || []);
+      setSchedules(schedRes.schedules || []);
       if (chRes.channels.length > 0 && !chRes.channels.some((c) => c.id === selectedChannelId)) {
         setSelectedChannelId(chRes.channels[0].id);
       }
@@ -197,6 +219,24 @@ export function AdminPage({ onNavigate }: AdminPageProps) {
     if (authed) void refreshAll();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [client, authed]);
+
+  // 1s ticker for schedule countdowns
+  useEffect(() => {
+    if (!authed) return;
+    const t = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, [authed]);
+
+  // Periodically sync when there are pending schedules so triggered status reflects automatically
+  const hasPendingSchedules = schedules.some((s) => s.status === 'pending');
+  useEffect(() => {
+    if (!authed || !hasPendingSchedules) return;
+    const t = window.setInterval(() => {
+      void refreshAll();
+    }, 10_000);
+    return () => clearInterval(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [authed, hasPendingSchedules, client]);
 
   const handleCreateChannel = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -303,6 +343,69 @@ export function AdminPage({ onNavigate }: AdminPageProps) {
     const cur = channels.find((c) => c.id === selectedChannelId)?.currentAssetId;
     setSwitchAssetId(cur || assets[0]?.id || '');
   }, [selectedChannelId, channels, assets, switchAssetId]);
+
+  useEffect(() => {
+    if (schedAssetId && assets.some((a) => a.id === schedAssetId)) return;
+    setSchedAssetId(assets[0]?.id || '');
+  }, [assets, schedAssetId]);
+
+  const setQuickScheduleOffset = (minutes: number) => {
+    setSchedStartInput(toLocalDateTimeInput(Date.now() + minutes * 60_000));
+  };
+
+  const setTonight20 = () => {
+    const d = new Date();
+    d.setHours(20, 0, 0, 0);
+    if (d.getTime() <= Date.now() + 60_000) {
+      d.setDate(d.getDate() + 1);
+    }
+    setSchedStartInput(toLocalDateTimeInput(d.getTime()));
+  };
+
+  const handleCreateSchedule = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedChannelId) return;
+    const startAt = new Date(schedStartInput).getTime();
+    if (!Number.isFinite(startAt) || startAt <= Date.now()) {
+      flash('err', '请选择晚于当前时间的开播时间');
+      return;
+    }
+    if (schedSourceType === 'vod_live' && !schedAssetId) {
+      flash('err', '请先上传并选择要定时播放的影片');
+      return;
+    }
+    try {
+      await client.createSchedule({
+        channelId: selectedChannelId,
+        title: schedTitle.trim() || undefined,
+        sourceType: schedSourceType,
+        assetId: schedSourceType === 'vod_live' ? schedAssetId : undefined,
+        loop: schedSourceType === 'vod_live' ? schedLoop : false,
+        transcode: schedTranscode,
+        startAt,
+      });
+      setSchedTitle('');
+      flash('ok', `已为 #${selectedChannelId} 创建定时开播任务（${formatScheduleTime(startAt)}）`);
+      await refreshAll();
+    } catch (err) {
+      flash('err', (err as Error).message);
+    }
+  };
+
+  const handleDeleteSchedule = async (id: string) => {
+    try {
+      await client.deleteSchedule(id);
+      flash('ok', '已取消 / 删除该定时开播任务');
+      await refreshAll();
+    } catch (err) {
+      flash('err', (err as Error).message);
+    }
+  };
+
+  const visibleSchedules =
+    schedScope === 'channel'
+      ? schedules.filter((s) => s.channelId === selectedChannelId)
+      : schedules;
 
   const assetName = (id?: string) =>
     (id && assets.find((a) => a.id === id)?.originalName) || id || '';
@@ -757,6 +860,233 @@ export function AdminPage({ onNavigate }: AdminPageProps) {
 
         {/* Right: Video Library Upload & VOD-to-Live + Distributed Backend P2P Cluster */}
         <div className="space-y-6 lg:col-span-7">
+          {/* Scheduled Broadcast / 定时开播排播 */}
+          <section className="rounded-2xl border border-zinc-800 bg-zinc-900/70 p-4 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-sm font-semibold text-white flex items-center gap-2">
+                <CalendarClock className="h-4 w-4 text-amber-400" />
+                定时开播 / 节目排播
+              </h2>
+              <span className="font-mono text-[11px] text-indigo-300">目标: #{selectedChannelId}</span>
+            </div>
+
+            <form onSubmit={handleCreateSchedule} className="space-y-3 rounded-xl border border-zinc-800 bg-zinc-950/60 p-3.5">
+              {/* Mode selector */}
+              <div className="grid grid-cols-3 gap-1.5 rounded-xl bg-zinc-900 p-1 text-xs">
+                {(
+                  [
+                    { key: 'vod_live', label: '定时播放影片' },
+                    { key: 'rtmp', label: '定时接收 RTMP' },
+                    { key: 'srt', label: '定时接收 SRT' },
+                  ] as const
+                ).map((tab) => (
+                  <button
+                    key={tab.key}
+                    type="button"
+                    onClick={() => setSchedSourceType(tab.key)}
+                    className={`rounded-lg px-2.5 py-1.5 font-medium transition-colors cursor-pointer ${
+                      schedSourceType === tab.key
+                        ? 'bg-indigo-600 text-white'
+                        : 'text-zinc-400 hover:text-zinc-200'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                <div>
+                  <label className="mb-1 block text-[11px] text-zinc-400">计划开播时间（本地时区）</label>
+                  <input
+                    type="datetime-local"
+                    required
+                    value={schedStartInput}
+                    onChange={(e) => setSchedStartInput(e.target.value)}
+                    className="w-full rounded-xl border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs text-white focus:border-indigo-500 focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] text-zinc-400">场次标题（选填，展示在观众倒计时中）</label>
+                  <input
+                    value={schedTitle}
+                    onChange={(e) => setSchedTitle(e.target.value)}
+                    placeholder={schedSourceType === 'vod_live' ? '如：周五夜场 · 星际穿越' : '如：今晚游戏直播'}
+                    className="w-full rounded-xl border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs text-white focus:border-indigo-500 focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              {/* Quick time shortcuts */}
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                <span className="text-zinc-500">快捷设定：</span>
+                {[
+                  { label: '+1 分钟', mins: 1 },
+                  { label: '+5 分钟', mins: 5 },
+                  { label: '+30 分钟', mins: 30 },
+                  { label: '+1 小时', mins: 60 },
+                ].map((opt) => (
+                  <button
+                    key={opt.mins}
+                    type="button"
+                    onClick={() => setQuickScheduleOffset(opt.mins)}
+                    className="rounded-md border border-zinc-700 bg-zinc-900 px-2 py-0.5 text-zinc-300 hover:bg-zinc-800 cursor-pointer"
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  onClick={setTonight20}
+                  className="rounded-md border border-zinc-700 bg-zinc-900 px-2 py-0.5 text-zinc-300 hover:bg-zinc-800 cursor-pointer"
+                >
+                  今晚 20:00
+                </button>
+              </div>
+
+              {schedSourceType === 'vod_live' ? (
+                <div className="space-y-2">
+                  <select
+                    value={schedAssetId}
+                    onChange={(e) => setSchedAssetId(e.target.value)}
+                    className="w-full rounded-xl border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs text-white focus:border-indigo-500 focus:outline-none"
+                  >
+                    {assets.length === 0 && <option value="">请先在下方上传影片</option>}
+                    {assets.map((a) => (
+                      <option key={a.id} value={a.id}>
+                        {a.originalName} ({formatBytes(a.size)})
+                      </option>
+                    ))}
+                  </select>
+                  <div className="flex flex-wrap items-center gap-4 text-xs text-zinc-300">
+                    <label className="flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={schedLoop}
+                        onChange={(e) => setSchedLoop(e.target.checked)}
+                        className="accent-indigo-500"
+                      />
+                      循环轮播
+                    </label>
+                    <label className="flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={schedTranscode}
+                        onChange={(e) => setSchedTranscode(e.target.checked)}
+                        className="accent-indigo-500"
+                      />
+                      强制转码 H.264/AAC
+                    </label>
+                  </div>
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  <label className="flex items-center gap-1.5 text-xs text-zinc-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={schedTranscode}
+                      onChange={(e) => setSchedTranscode(e.target.checked)}
+                      className="accent-indigo-500"
+                    />
+                    服务端重新转码 (关闭则直出 copy，CPU 占用极低)
+                  </label>
+                  <p className="text-[11px] text-zinc-400">
+                    到达指定时间后，节点将自动开启 {schedSourceType.toUpperCase()} 推流监听端口，届时使用左侧推流地址和推流码推流即可开播。
+                  </p>
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={schedSourceType === 'vod_live' && !schedAssetId}
+                className="flex w-full items-center justify-center gap-1.5 rounded-xl bg-amber-500 px-3.5 py-2 text-xs font-semibold text-zinc-950 hover:bg-amber-400 disabled:cursor-not-allowed disabled:opacity-40 cursor-pointer"
+              >
+                <Clock className="h-3.5 w-3.5" />
+                添加到定时开播队列
+              </button>
+            </form>
+
+            {/* Schedule Queue */}
+            <div className="space-y-2">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-medium text-zinc-400">
+                  排播队列 ({visibleSchedules.length})
+                </span>
+                <div className="flex gap-1">
+                  <button
+                    type="button"
+                    onClick={() => setSchedScope('channel')}
+                    className={`rounded-md px-2 py-0.5 text-[11px] cursor-pointer ${
+                      schedScope === 'channel' ? 'bg-zinc-800 text-white' : 'text-zinc-500 hover:text-zinc-300'
+                    }`}
+                  >
+                    当前频道
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSchedScope('all')}
+                    className={`rounded-md px-2 py-0.5 text-[11px] cursor-pointer ${
+                      schedScope === 'all' ? 'bg-zinc-800 text-white' : 'text-zinc-500 hover:text-zinc-300'
+                    }`}
+                  >
+                    全部频道
+                  </button>
+                </div>
+              </div>
+
+              {visibleSchedules.length === 0 ? (
+                <div className="rounded-xl border border-dashed border-zinc-800 p-4 text-center text-xs text-zinc-500">
+                  暂无定时开播任务。设定好时间后，即使关闭管理页面，后端节点也会准点自动开播。
+                </div>
+              ) : (
+                <div className="divide-y divide-zinc-800/80 rounded-xl border border-zinc-800 bg-zinc-950/60">
+                  {visibleSchedules.map((sc) => (
+                    <div key={sc.id} className="flex flex-wrap items-center justify-between gap-2 p-3 text-xs">
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span
+                            className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                              sc.status === 'pending'
+                                ? 'border border-amber-500/30 bg-amber-500/15 text-amber-300'
+                                : sc.status === 'triggered'
+                                  ? 'border border-emerald-500/30 bg-emerald-500/15 text-emerald-300'
+                                  : 'border border-rose-500/30 bg-rose-500/15 text-rose-300'
+                            }`}
+                          >
+                            {sc.status === 'pending'
+                              ? `倒计时 ${formatCountdown(sc.startAt, nowMs)}`
+                              : sc.status === 'triggered'
+                                ? '已自动开播'
+                                : '触发失败'}
+                          </span>
+                          <span className="font-semibold text-white truncate">
+                            {sc.title || (sc.sourceType === 'vod_live' ? sc.assetName || sc.assetId : `${sc.sourceType.toUpperCase()} 直播接入`)}
+                          </span>
+                          <span className="font-mono text-[11px] text-zinc-500">#{sc.channelId}</span>
+                        </div>
+                        <div className="text-[11px] text-zinc-400">
+                          {formatScheduleTime(sc.startAt)} · {sourceLabel[sc.sourceType] || sc.sourceType}
+                          {sc.sourceType === 'vod_live' && sc.assetName ? ` · ${sc.assetName}` : ''}
+                        </div>
+                        {sc.error && (
+                          <div className="text-[11px] text-rose-400">{sc.error}</div>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void handleDeleteSchedule(sc.id)}
+                        title={sc.status === 'pending' ? '取消定时任务' : '删除记录'}
+                        className="rounded-lg p-1.5 text-zinc-500 hover:bg-zinc-800 hover:text-rose-400 cursor-pointer"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </section>
+
           {/* Upload Video & VOD-to-Live */}
           <section className="rounded-2xl border border-zinc-800 bg-zinc-900/70 p-4 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2">

@@ -2,6 +2,33 @@ export type SourceType = 'idle' | 'vod_live' | 'rtmp' | 'srt' | 'http_push';
 
 export type PlaybackMode = 'live' | 'from-start';
 
+export type ScheduleStatus = 'pending' | 'triggered' | 'failed';
+
+export interface ScheduleSummary {
+  id: string;
+  title?: string;
+  sourceType: SourceType;
+  assetName?: string;
+  startAt: number;
+}
+
+export interface Schedule {
+  id: string;
+  channelId: string;
+  title?: string;
+  sourceType: SourceType;
+  assetId?: string;
+  assetName?: string;
+  loop: boolean;
+  transcode: boolean;
+  port?: number;
+  startAt: number;
+  status: ScheduleStatus;
+  error?: string;
+  createdAt: number;
+  triggeredAt?: number;
+}
+
 export interface Channel {
   id: string;
   name: string;
@@ -15,6 +42,7 @@ export interface Channel {
   updatedAt: number;
   latestSeq: number;
   segmentDuration: number;
+  nextSchedule?: ScheduleSummary;
 }
 
 export interface SegmentResource {

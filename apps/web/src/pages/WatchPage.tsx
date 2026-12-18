@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import { ArrowLeft, Copy, Check } from 'lucide-react';
-import { discoverCluster } from '../lib/api';
+import { ArrowLeft, Clock, Copy, Check } from 'lucide-react';
+import { discoverCluster, formatScheduleTime } from '../lib/api';
 import { getEndpointConfig } from '../config';
 import { P2PEngine } from '../p2p/p2pEngine';
 import type { Channel, ChatMessage, LocalP2PStats } from '../types';
@@ -32,9 +32,16 @@ export function WatchPage({ channelId, onNavigate }: WatchPageProps) {
     }
   });
 
-  // Discover channel metadata and healthy distributed edge nodes
+  // Discover channel metadata and healthy distributed edge nodes.
+  // Poll faster (every 2s) when a scheduled broadcast is within 15s of starting
+  // so viewers pick up the live stream automatically right on cue.
+  const nextSchedStartRef = useRef<number | null>(null);
+  nextSchedStartRef.current = channel?.nextSchedule?.startAt ?? null;
+
   useEffect(() => {
     let active = true;
+    let timerId = 0;
+
     const syncCluster = async () => {
       const res = await discoverCluster();
       if (!active) return;
@@ -46,12 +53,22 @@ export function WatchPage({ channelId, onNavigate }: WatchPageProps) {
         const next = Array.from(new Set(res.edgeNodes)).sort();
         setEdgeNodes((prev) => (prev.join(',') === next.join(',') ? prev : next));
       }
+
+      const upcomingAt = found?.nextSchedule?.startAt ?? nextSchedStartRef.current;
+      const nearTrigger =
+        upcomingAt !== null &&
+        upcomingAt - Date.now() <= 15_000 &&
+        upcomingAt - Date.now() >= -30_000;
+      const delayMs = nearTrigger && !found?.live ? 2000 : 10_000;
+      if (active) {
+        timerId = window.setTimeout(() => void syncCluster(), delayMs);
+      }
     };
+
     void syncCluster();
-    const timer = window.setInterval(() => void syncCluster(), 10_000);
     return () => {
       active = false;
-      clearInterval(timer);
+      window.clearTimeout(timerId);
     };
   }, [channelId]);
 
@@ -110,6 +127,12 @@ export function WatchPage({ channelId, onNavigate }: WatchPageProps) {
                   LIVE
                 </span>
               )}
+              {channel?.nextSchedule && (
+                <span className="inline-flex items-center gap-1 rounded-full border border-amber-500/30 bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-300">
+                  <Clock className="h-3 w-3" />
+                  定时 {formatScheduleTime(channel.nextSchedule.startAt)}
+                </span>
+              )}
             </div>
             <p className="text-xs text-zinc-400">
               {channel?.description || '浏览器 WebRTC P2P 分片互传 + 分布式后端边缘节点联合分发'}
@@ -137,6 +160,7 @@ export function WatchPage({ channelId, onNavigate }: WatchPageProps) {
             p2pEngine={engine}
             incomingDanmaku={latestDanmaku}
             isLive={Boolean(channel?.live)}
+            nextSchedule={channel?.nextSchedule}
             onMediaTimeChange={(sec) => {
               currentMediaTimeRef.current = sec;
             }}
