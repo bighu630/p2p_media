@@ -16,7 +16,6 @@ interface WatchPageProps {
 export function WatchPage({ channelId, onNavigate }: WatchPageProps) {
   const [channel, setChannel] = useState<Channel | null>(null);
   const [edgeNodes, setEdgeNodes] = useState<string[]>([getEndpointConfig().fallbackBackendUrl]);
-  const [activeEdgeNode, setActiveEdgeNode] = useState<string>(getEndpointConfig().fallbackBackendUrl);
   const [engine, setEngine] = useState<P2PEngine | null>(null);
   const [p2pStats, setP2PStats] = useState<LocalP2PStats | null>(null);
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
@@ -40,8 +39,10 @@ export function WatchPage({ channelId, onNavigate }: WatchPageProps) {
       const found = res.channels.find((c) => c.id === channelId) || null;
       setChannel(found);
       if (res.edgeNodes.length > 0) {
-        setEdgeNodes(res.edgeNodes);
-        setActiveEdgeNode((curr) => (res.edgeNodes.includes(curr) ? curr : res.edgeNodes[0]));
+        // Keep the list stable (deduped + sorted): a new array identity on every poll
+        // is unnecessary churn; the player reads it through a ref and never restarts.
+        const next = Array.from(new Set(res.edgeNodes)).sort();
+        setEdgeNodes((prev) => (prev.join(',') === next.join(',') ? prev : next));
       }
     };
     void syncCluster();
@@ -129,8 +130,6 @@ export function WatchPage({ channelId, onNavigate }: WatchPageProps) {
           <VideoPlayer
             channelId={channelId}
             edgeNodes={edgeNodes}
-            activeEdgeNode={activeEdgeNode}
-            onSelectEdgeNode={setActiveEdgeNode}
             p2pEngine={engine}
             incomingDanmaku={latestDanmaku}
             isLive={Boolean(channel?.live)}

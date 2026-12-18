@@ -37,7 +37,7 @@ func startTestNode(t *testing.T, id, role string, prefetch bool, bootstrap []str
 		PrefetchSegments: prefetch,
 		BootstrapPeers:   bootstrap,
 	}
-	store, err := media.NewStore(cfg.NodeID, cfg.DataDir, cfg.MaxCacheMB)
+	store, err := media.NewStore(cfg.NodeID, cfg.Role, cfg.DataDir, cfg.MaxCacheMB)
 	if err != nil {
 		t.Fatalf("NewStore failed: %v", err)
 	}

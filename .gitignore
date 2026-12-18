@@ -8,3 +8,8 @@ data-*/
 .env.local
 .DS_Store
 *.tsbuildinfo
+
+# runtime media data (DATA_DIR of the local Go node)
+data/
+# local registry mirror
+.npmrc

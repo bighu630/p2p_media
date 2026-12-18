@@ -25,11 +25,15 @@ interface AdminPageProps {
 export function AdminPage({ onNavigate }: AdminPageProps) {
   const [token, setToken] = useState(() => {
     try {
-      return sessionStorage.getItem('meshcinema_admin_token') || 'dev-admin-token';
+      return sessionStorage.getItem('meshcinema_admin_token') || '';
     } catch {
-      return 'dev-admin-token';
+      return '';
     }
   });
+  const [authed, setAuthed] = useState<boolean | null>(null);
+  const [loginInput, setLoginInput] = useState('');
+  const [loginError, setLoginError] = useState<string | null>(null);
+  const [loginBusy, setLoginBusy] = useState(false);
   const [targetNodeUrl, setTargetNodeUrl] = useState(() => getEndpointConfig().fallbackBackendUrl);
   const [discoveredNodes, setDiscoveredNodes] = useState<BackendNode[]>([]);
 
@@ -61,9 +65,95 @@ export function AdminPage({ onNavigate }: AdminPageProps) {
 
   const client = useMemo(() => new AdminClient(targetNodeUrl, token), [targetNodeUrl, token]);
 
+  const isAuthError = (text: string) => /unauthorized|invalid admin token|\b401\b/i.test(text);
+
+  const handleLogout = () => {
+    try {
+      sessionStorage.removeItem('meshcinema_admin_token');
+    } catch {
+      // ignore
+    }
+    setToken('');
+    setAuthed(false);
+    setNotice(null);
+    setChannels([]);
+    setAssets([]);
+    setJobs([]);
+    setClusterInfo(null);
+    setDiscoveredNodes([]);
+  };
+
   const flash = (type: 'ok' | 'err', text: string) => {
+    if (type === 'err' && isAuthError(text)) {
+      handleLogout();
+      setLoginError('登录状态已失效，请重新登录');
+      return;
+    }
     setNotice({ type, text });
     setTimeout(() => setNotice((curr) => (curr?.text === text ? null : curr)), 5000);
+  };
+
+  // Verify a stored token once on mount so the panel only renders for a logged-in admin.
+  useEffect(() => {
+    let active = true;
+    const verify = async () => {
+      if (!token) {
+        setAuthed(false);
+        return;
+      }
+      try {
+        await new AdminClient(targetNodeUrl, token).getCluster();
+        if (active) setAuthed(true);
+      } catch (err) {
+        if (!active) return;
+        const msg = (err as Error).message || '';
+        if (isAuthError(msg)) {
+          try {
+            sessionStorage.removeItem('meshcinema_admin_token');
+          } catch {
+            // ignore
+          }
+          setToken('');
+          setLoginError('登录已过期，请重新输入管理员令牌');
+        } else {
+          setLoginError(`无法连接后端节点: ${msg}`);
+        }
+        setAuthed(false);
+      }
+    };
+    void verify();
+    return () => {
+      active = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const handleLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const value = loginInput.trim();
+    if (!value) {
+      setLoginError('请输入管理员令牌');
+      return;
+    }
+    setLoginBusy(true);
+    setLoginError(null);
+    try {
+      await new AdminClient(targetNodeUrl, value).getCluster();
+      setToken(value);
+      try {
+        sessionStorage.setItem('meshcinema_admin_token', value);
+      } catch {
+        // ignore
+      }
+      setLoginInput('');
+      setNotice(null);
+      setAuthed(true);
+    } catch (err) {
+      const msg = (err as Error).message || '';
+      setLoginError(isAuthError(msg) ? '令牌不正确，请重试' : `无法连接后端节点: ${msg}`);
+    } finally {
+      setLoginBusy(false);
+    }
   };
 
   const refreshAll = async () => {
@@ -103,17 +193,9 @@ export function AdminPage({ onNavigate }: AdminPageProps) {
   };
 
   useEffect(() => {
-    void refreshAll();
-  }, [client]);
-
-  const saveToken = (val: string) => {
-    setToken(val);
-    try {
-      sessionStorage.setItem('meshcinema_admin_token', val);
-    } catch {
-      // ignore
-    }
-  };
+    if (authed) void refreshAll();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [client, authed]);
 
   const handleCreateChannel = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -225,6 +307,76 @@ export function AdminPage({ onNavigate }: AdminPageProps) {
   const srtPushUrl = `srt://${hostName}:${clusterInfo?.srtPort ?? 9000}?mode=caller&streamid=${selectedChannel?.streamKey || ''}`;
   const ffmpegHttpPushCmd = `ffmpeg -re -i movie.mp4 -c:v libx264 -preset veryfast -g 48 -c:a aac -f hls -hls_time 2 -hls_list_size 8 -method PUT -headers "X-Stream-Key: ${selectedChannel?.streamKey || 'YOUR_KEY'}\\r\\n" -hls_segment_filename "${targetNodeUrl.replace(/\/+$/, '')}/api/v1/ingest/${selectedChannelId}/segment/seg_%06d.ts" "${targetNodeUrl.replace(/\/+$/, '')}/api/v1/ingest/${selectedChannelId}/playlist"`;
 
+  if (authed === null) {
+    return (
+      <div className="mx-auto flex min-h-[70vh] max-w-md items-center justify-center px-4">
+        <div className="flex items-center gap-2 text-xs text-zinc-400">
+          <RefreshCw className="h-4 w-4 animate-spin text-indigo-400" />
+          正在验证管理权限…
+        </div>
+      </div>
+    );
+  }
+
+  if (!authed) {
+    return (
+      <div className="mx-auto flex min-h-[75vh] max-w-md flex-col items-center justify-center px-4">
+        <form
+          onSubmit={handleLogin}
+          className="w-full space-y-4 rounded-2xl border border-zinc-800 bg-zinc-900/70 p-6 shadow-2xl"
+        >
+          <div className="flex flex-col items-center gap-2 text-center">
+            <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-indigo-500/15 text-indigo-300">
+              <KeyRound className="h-5 w-5" />
+            </div>
+            <h1 className="text-lg font-bold text-white">管理后台登录</h1>
+            <p className="text-xs text-zinc-400">登录后可查看并控制播控面板、影片库与 P2P 节点</p>
+          </div>
+
+          <div className="relative">
+            <KeyRound className="pointer-events-none absolute left-3 top-2.5 h-3.5 w-3.5 text-zinc-500" />
+            <input
+              type="password"
+              autoFocus
+              autoComplete="current-password"
+              value={loginInput}
+              onChange={(e) => {
+                setLoginInput(e.target.value);
+                if (loginError) setLoginError(null);
+              }}
+              placeholder="Admin Token"
+              className="w-full rounded-xl border border-zinc-700 bg-zinc-950 pl-9 pr-3 py-2 text-sm text-white focus:border-indigo-500 focus:outline-none"
+            />
+          </div>
+
+          {loginError && (
+            <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
+              {loginError}
+            </div>
+          )}
+
+          <button
+            type="submit"
+            disabled={loginBusy}
+            className="w-full rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-indigo-500 disabled:opacity-60 cursor-pointer"
+          >
+            {loginBusy ? '验证中…' : '登录'}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onNavigate('/')}
+            className="w-full rounded-xl bg-zinc-800 px-4 py-2 text-xs text-zinc-300 hover:bg-zinc-700 cursor-pointer"
+          >
+            返回放映大厅
+          </button>
+
+          <p className="break-all text-center text-[11px] text-zinc-500">管理节点：{targetNodeUrl}</p>
+        </form>
+      </div>
+    );
+  }
+
   return (
     <div className="mx-auto max-w-7xl px-4 py-6 space-y-6">
       {/* Header + Auth Bar */}
@@ -272,15 +424,18 @@ export function AdminPage({ onNavigate }: AdminPageProps) {
           </div>
 
           <div>
-            <label className="mb-1 block text-xs text-zinc-400">Admin Token (Bearer)</label>
-            <div className="relative">
-              <KeyRound className="pointer-events-none absolute left-3 top-2.5 h-3.5 w-3.5 text-zinc-500" />
-              <input
-                type="password"
-                value={token}
-                onChange={(e) => saveToken(e.target.value)}
-                className="w-full rounded-xl border border-zinc-700 bg-zinc-950 pl-9 pr-3 py-2 text-xs text-white focus:border-indigo-500 focus:outline-none"
-              />
+            <label className="mb-1 block text-xs text-zinc-400">管理员会话</label>
+            <div className="flex items-center gap-2">
+              <span className="flex-1 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-300">
+                已登录（令牌已校验）
+              </span>
+              <button
+                type="button"
+                onClick={handleLogout}
+                className="rounded-xl bg-zinc-800 px-3.5 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-700 cursor-pointer"
+              >
+                退出登录
+              </button>
             </div>
           </div>
         </div>

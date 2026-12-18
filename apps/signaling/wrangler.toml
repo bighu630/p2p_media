@@ -2,8 +2,14 @@ name = "p2p-media-signaling"
 main = "src/index.ts"
 compatibility_date = "2025-05-01"
 
-[vars]
-ADMIN_TOKEN = "dev-admin-token"
+# ADMIN_TOKEN lives in a Worker secret (wrangler secret put ADMIN_TOKEN).
+# Local dev: `wrangler dev --var ADMIN_TOKEN:dev-admin-token`.
+
+routes = [
+  # ssignal is the hidden "custom origin" for the SaaS custom hostname
+  # signal.whosworld.fun (which is served through the 优选 CNAME chain).
+  { pattern = "ssignal.whosworld.fun", custom_domain = true }
+]
 
 [[durable_objects.bindings]]
 name = "ROOM_DO"

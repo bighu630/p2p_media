@@ -20,7 +20,7 @@ import (
 func main() {
 	cfg := config.Load()
 
-	store, err := media.NewStore(cfg.NodeID, cfg.DataDir, cfg.MaxCacheMB)
+	store, err := media.NewStore(cfg.NodeID, cfg.Role, cfg.DataDir, cfg.MaxCacheMB)
 	if err != nil {
 		log.Fatalf("failed to initialize media store: %v", err)
 	}

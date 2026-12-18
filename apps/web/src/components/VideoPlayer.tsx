@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import Hls from 'hls.js';
-import { MessageSquare, Radio, RefreshCw, Server } from 'lucide-react';
+import { MessageSquare, Radio, RefreshCw } from 'lucide-react';
 import type { ChatMessage } from '../types';
 import type { P2PEngine } from '../p2p/p2pEngine';
 import { createHlsP2PLoader } from '../p2p/hlsP2pLoader';
@@ -14,8 +14,6 @@ interface DanmakuBubble {
 interface VideoPlayerProps {
   channelId: string;
   edgeNodes: string[];
-  activeEdgeNode: string;
-  onSelectEdgeNode: (edgeUrl: string) => void;
   p2pEngine: P2PEngine | null;
   incomingDanmaku: ChatMessage | null;
   isLive: boolean;
@@ -24,16 +22,16 @@ interface VideoPlayerProps {
 export function VideoPlayer({
   channelId,
   edgeNodes,
-  activeEdgeNode,
-  onSelectEdgeNode,
   p2pEngine,
   incomingDanmaku,
   isLive,
 }: VideoPlayerProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const hlsRef = useRef<Hls | null>(null);
-  const activeEdgeRef = useRef(activeEdgeNode);
-  activeEdgeRef.current = activeEdgeNode;
+  // Node list is read through a ref so it can change (nodes joining/leaving,
+  // requests landing on different nodes) without rebuilding the player.
+  const edgeNodesRef = useRef(edgeNodes);
+  edgeNodesRef.current = edgeNodes;
 
   const [status, setStatus] = useState<'loading' | 'playing' | 'offline'>('loading');
   const [liveLatency, setLiveLatency] = useState<number | null>(null);
@@ -58,26 +56,27 @@ export function VideoPlayer({
 
   useEffect(() => {
     const video = videoRef.current;
-    if (!video || !p2pEngine || !activeEdgeNode) return;
+    const edges = edgeNodesRef.current.filter(Boolean);
+    if (!video || !p2pEngine || edges.length === 0) return;
 
     setStatus('loading');
-    const streamUrl = `${activeEdgeNode.replace(/\/+$/, '')}/hls/${encodeURIComponent(channelId)}/index.m3u8`;
-    p2pEngine.setActiveEdgeNode(activeEdgeNode);
+    const streamUrl = `${edges[0].replace(/\/+$/, '')}/hls/${encodeURIComponent(channelId)}/index.m3u8`;
+    p2pEngine.setActiveEdgeNode(edges[0]);
 
     if (Hls.isSupported()) {
       const CustomLoader = createHlsP2PLoader({
         engine: p2pEngine,
-        edgeNodes,
-        getActiveEdgeNode: () => activeEdgeRef.current,
-        onEdgeNodeSwitch: (newEdge) => onSelectEdgeNode(newEdge),
+        getEdgeNodes: () => edgeNodesRef.current,
       });
 
       const hls = new Hls({
-        lowLatencyMode: true,
+        lowLatencyMode: false,
         liveSyncDurationCount: 3,
-        liveMaxLatencyDurationCount: 6,
-        maxBufferLength: 16,
-        backBufferLength: 12,
+        // Let a slow connection fall behind and buffer instead of seeking / switching.
+        liveMaxLatencyDurationCount: 20,
+        maxBufferLength: 30,
+        maxMaxBufferLength: 60,
+        backBufferLength: 20,
         loader: CustomLoader as unknown as typeof Hls.DefaultConfig.loader,
       });
       hlsRef.current = hls;
@@ -123,7 +122,7 @@ export function VideoPlayer({
         void video.play().catch(() => {});
       });
     }
-  }, [channelId, activeEdgeNode, edgeNodes.join(','), p2pEngine, reloadNonce]);
+  }, [channelId, p2pEngine, reloadNonce]);
 
   const jumpToLiveEdge = () => {
     const hls = hlsRef.current;
@@ -219,22 +218,6 @@ export function VideoPlayer({
             <MessageSquare className="h-3 w-3" />
             弹幕 {showDanmaku ? '开' : '关'}
           </button>
-        </div>
-
-        <div className="flex items-center gap-2">
-          <Server className="h-3.5 w-3.5 text-zinc-400" />
-          <span className="text-zinc-400">边缘回源节点:</span>
-          <select
-            value={activeEdgeNode}
-            onChange={(e) => onSelectEdgeNode(e.target.value)}
-            className="rounded-md border border-zinc-700 bg-zinc-950 px-2 py-1 text-xs text-zinc-200 focus:border-indigo-500 focus:outline-none"
-          >
-            {edgeNodes.map((url) => (
-              <option key={url} value={url}>
-                {url}
-              </option>
-            ))}
-          </select>
         </div>
       </div>
     </div>

@@ -21,10 +21,20 @@ export function ChatPanel({
   const [asDanmaku, setAsDanmaku] = useState(true);
   const [editingName, setEditingName] = useState(false);
   const [nameInput, setNameInput] = useState(nickname);
-  const bottomRef = useRef<HTMLDivElement | null>(null);
+  const listRef = useRef<HTMLDivElement | null>(null);
+  const lastMessageCount = useRef(messages.length);
 
+  // Scroll ONLY the message list itself. scrollIntoView() would also scroll the
+  // page, yanking the viewport (and focus) away while the user is typing.
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
+    const el = listRef.current;
+    if (!el) return;
+    if (messages.length <= lastMessageCount.current) {
+      lastMessageCount.current = messages.length;
+      return;
+    }
+    lastMessageCount.current = messages.length;
+    el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
   }, [messages.length]);
 
   const handleSubmit = (e: React.FormEvent) => {
@@ -87,7 +97,7 @@ export function ChatPanel({
       </div>
 
       {/* Messages */}
-      <div className="flex-1 space-y-2.5 overflow-y-auto p-4 text-sm">
+      <div ref={listRef} className="flex-1 space-y-2.5 overflow-y-auto p-4 text-sm">
         {messages.length === 0 ? (
           <div className="py-12 text-center text-xs text-zinc-500">
             还没有消息，发一条弹幕和大家一起看电影吧！
@@ -108,7 +118,6 @@ export function ChatPanel({
             </div>
           ))
         )}
-        <div ref={bottomRef} />
       </div>
 
       {/* Input */}

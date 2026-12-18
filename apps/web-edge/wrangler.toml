@@ -1,0 +1,11 @@
+name = "p2p-media-web-static"
+compatibility_date = "2025-05-01"
+
+# Static Assets worker that mirrors the Vite build (apps/web/dist).
+# It exists so the public hostname cinema.whosworld.fun can be a SaaS custom
+# hostname (served through the 优选 CNAME chain) with a Worker route taking over
+# the request — Pages custom domains cannot be served when DNS is grey-clouded.
+
+[assets]
+directory = "./dist"
+not_found_handling = "single-page-application"

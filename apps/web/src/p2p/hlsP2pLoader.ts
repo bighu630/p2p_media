@@ -10,9 +10,9 @@ import type { P2PEngine } from './p2pEngine';
 
 export interface P2PLoaderOptions {
   engine: P2PEngine;
-  edgeNodes: string[];
-  getActiveEdgeNode: () => string;
-  onEdgeNodeSwitch?: (newEdgeUrl: string) => void;
+  // Getter instead of a fixed array: the node list can change at runtime without
+  // rebuilding the player (no stream restart, no lost buffer).
+  getEdgeNodes: () => string[];
 }
 
 function isMediaSegmentUrl(url: string): boolean {
@@ -36,6 +36,31 @@ function rewriteToEdge(originalUrl: string, edgeBaseUrl: string): string {
   }
 }
 
+// Multi-node pull tuning: segment fetches start on the primary node immediately and
+// hedge to the next node after this delay so a slow node never blocks playback.
+const HEDGE_DELAY_MS = 500;
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// Resolves with the first fulfilled promise; rejects once every task failed.
+function firstSuccess<T>(tasks: Promise<T>[]): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    let pending = tasks.length;
+    if (pending === 0) {
+      reject(new Error('no candidates'));
+      return;
+    }
+    for (const task of tasks) {
+      task.then(resolve, () => {
+        pending -= 1;
+        if (pending === 0) reject(new Error('all candidates failed'));
+      });
+    }
+  });
+}
+
 export function createHlsP2PLoader(opts: P2PLoaderOptions) {
   const BaseLoader = Hls.DefaultConfig.loader;
 
@@ -43,6 +68,7 @@ export function createHlsP2PLoader(opts: P2PLoaderOptions) {
     private inner: Loader<LoaderContext>;
     private aborted = false;
     private abortController: AbortController | null = null;
+    private segmentCounter = 0;
     public context: LoaderContext | null = null;
     public stats: LoaderStats;
 
@@ -85,30 +111,33 @@ export function createHlsP2PLoader(opts: P2PLoaderOptions) {
       callbacks: LoaderCallbacks<LoaderContext>
     ): Promise<void> {
       const candidates = this.orderedEdges();
-      for (let i = 0; i < candidates.length; i++) {
-        const edge = candidates[i];
+      const ctrl = new AbortController();
+      this.abortController = ctrl;
+
+      // Playlists are tiny: race every node at once and keep whichever answers first.
+      const attempts = candidates.map(async (edge) => {
         const url = rewriteToEdge(context.url, edge);
-        try {
-          const resp = await fetch(url, { cache: 'no-store' });
-          if (resp.ok) {
-            if (edge !== opts.getActiveEdgeNode()) {
-              opts.onEdgeNodeSwitch?.(edge);
-              opts.engine.setActiveEdgeNode(edge);
-            }
-            const text = await resp.text();
-            const now = performance.now();
-            this.stats.loading = { start: now - 10, first: now - 5, end: now };
-            this.stats.loaded = text.length;
-            this.stats.total = text.length;
-            callbacks.onSuccess({ url, data: text }, this.stats, context, resp);
-            return;
-          }
-        } catch {
-          // Try next healthy distributed edge node
-        }
+        const resp = await fetch(url, { cache: 'no-store', signal: ctrl.signal });
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const text = await resp.text();
+        return { edge, url, resp, text };
+      });
+
+      try {
+        const winner = await firstSuccess(attempts);
+        ctrl.abort();
+        if (this.aborted) return;
+        const now = performance.now();
+        this.stats.loading = { start: now - 10, first: now - 5, end: now };
+        this.stats.loaded = winner.text.length;
+        this.stats.total = winner.text.length;
+        callbacks.onSuccess({ url: winner.url, data: winner.text }, this.stats, context, winner.resp);
+        return;
+      } catch {
+        // Every node failed — let hls.js manage retries with its default loader.
       }
 
-      // Final fallback to hls.js default loader so hls.js manages retries cleanly
+      if (this.aborted) return;
       this.inner.load(context, config, callbacks);
     }
 
@@ -138,44 +167,55 @@ export function createHlsP2PLoader(opts: P2PLoaderOptions) {
 
       if (this.aborted) return;
 
-      // 2. Fallback to Distributed Go Backend Edge Nodes (with automatic multi-node failover)
+      // 2. Pull from every distributed backend node at once: the primary (round-robin
+      // per segment so load spreads across nodes) starts immediately, other nodes are
+      // hedged in parallel and whichever response lands first wins.
       const candidates = this.orderedEdges();
-      this.abortController = new AbortController();
+      const count = candidates.length;
+      const fragSn = (context as unknown as { frag?: { sn?: number } }).frag?.sn;
+      const seq = typeof fragSn === 'number' && Number.isFinite(fragSn) ? fragSn : this.segmentCounter++;
+      const offset = count > 1 ? Math.abs(seq) % count : 0;
+      const rotated = [...candidates.slice(offset), ...candidates.slice(0, offset)];
 
-      for (const edge of candidates) {
-        if (this.aborted) return;
+      const ctrl = new AbortController();
+      this.abortController = ctrl;
+
+      const tryEdge = async (edge: string) => {
         const targetUrl = rewriteToEdge(context.url, edge);
-        try {
-          const resp = await fetch(targetUrl, { signal: this.abortController.signal });
-          if (!resp.ok) continue;
+        const resp = await fetch(targetUrl, { signal: ctrl.signal });
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const buf = await resp.arrayBuffer();
+        if (!buf.byteLength) throw new Error('empty segment');
+        return { edge, targetUrl, resp, buf };
+      };
 
-          const buf = await resp.arrayBuffer();
-          if (this.aborted) return;
+      const attempts = rotated.map(async (edge, i) => {
+        if (i > 0) await delay(HEDGE_DELAY_MS * i);
+        if (this.aborted || ctrl.signal.aborted) throw new Error('aborted');
+        return tryEdge(edge);
+      });
 
-          if (edge !== opts.getActiveEdgeNode()) {
-            opts.onEdgeNodeSwitch?.(edge);
-            opts.engine.setActiveEdgeNode(edge);
-          }
+      try {
+        const winner = await firstSuccess(attempts);
+        ctrl.abort(); // cancel slower hedged requests
+        if (this.aborted) return;
 
-          opts.engine.recordHttpDownload(filename, buf);
-          const endTime = performance.now();
-          this.stats.loading = { start: startTime, first: endTime, end: endTime };
-          this.stats.loaded = buf.byteLength;
-          this.stats.total = buf.byteLength;
-          callbacks.onSuccess({ url: targetUrl, data: buf }, this.stats, context, resp);
-          return;
-        } catch {
-          if (this.aborted) return;
-          // Try next edge node
-        }
+        opts.engine.recordHttpDownload(filename, winner.buf);
+        const endTime = performance.now();
+        this.stats.loading = { start: startTime, first: endTime, end: endTime };
+        this.stats.loaded = winner.buf.byteLength;
+        this.stats.total = winner.buf.byteLength;
+        callbacks.onSuccess({ url: winner.targetUrl, data: winner.buf }, this.stats, context, winner.resp);
+        return;
+      } catch {
+        if (this.aborted) return;
       }
 
       callbacks.onError({ code: 503, text: 'All distributed backend edge nodes failed' }, context, null, this.stats);
     }
 
     private orderedEdges(): string[] {
-      const active = opts.getActiveEdgeNode();
-      const all = Array.from(new Set([active, ...opts.edgeNodes].filter(Boolean)));
+      const all = Array.from(new Set(opts.getEdgeNodes().filter(Boolean)));
       return all.length > 0 ? all : [''];
     }
   };

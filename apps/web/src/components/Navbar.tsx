@@ -20,55 +20,53 @@ export function Navbar({ currentPath, onNavigate }: NavbarProps) {
   return (
     <>
       <header className="sticky top-0 z-40 border-b border-zinc-800/80 bg-zinc-950/90 backdrop-blur">
-        <div className="mx-auto flex h-14 max-w-7xl items-center justify-between px-4">
-          <div className="flex items-center gap-6">
+        <div className="mx-auto flex max-w-7xl flex-wrap items-center gap-x-3 gap-y-1.5 px-4 py-2 sm:h-14 sm:flex-nowrap sm:gap-x-6 sm:py-0">
+          <button
+            onClick={() => onNavigate('/')}
+            className="order-1 flex shrink-0 items-center gap-2 whitespace-nowrap text-[15px] font-semibold tracking-tight text-white hover:text-indigo-400 transition-colors cursor-pointer sm:text-base"
+          >
+            <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-indigo-600 text-white shadow-sm shadow-indigo-500/30">
+              <Film className="h-4 w-4" />
+            </span>
+            <span className="whitespace-nowrap">MeshCinema</span>
+            <span className="hidden sm:inline-block whitespace-nowrap rounded bg-indigo-500/15 px-1.5 py-0.5 text-[11px] font-medium text-indigo-300 border border-indigo-500/30">
+              P2P Live
+            </span>
+          </button>
+
+          <nav className="order-3 flex w-full items-center gap-1 sm:order-2 sm:w-auto">
             <button
               onClick={() => onNavigate('/')}
-              className="flex items-center gap-2 text-base font-semibold tracking-tight text-white hover:text-indigo-400 transition-colors cursor-pointer"
+              className={`flex flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-1.5 text-sm font-medium transition-colors cursor-pointer sm:flex-none ${
+                currentPath === '/' || currentPath.startsWith('/watch')
+                  ? 'bg-zinc-800 text-white'
+                  : 'text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200'
+              }`}
             >
-              <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-indigo-600 text-white shadow-sm shadow-indigo-500/30">
-                <Film className="h-4 w-4" />
-              </span>
-              <span>MeshCinema</span>
-              <span className="rounded bg-indigo-500/15 px-1.5 py-0.5 text-[11px] font-medium text-indigo-300 border border-indigo-500/30">
-                P2P Live
-              </span>
+              <Radio className="h-3.5 w-3.5 shrink-0" />
+              放映大厅
             </button>
-
-            <nav className="flex items-center gap-1">
-              <button
-                onClick={() => onNavigate('/')}
-                className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-sm font-medium transition-colors cursor-pointer ${
-                  currentPath === '/' || currentPath.startsWith('/watch')
-                    ? 'bg-zinc-800 text-white'
-                    : 'text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200'
-                }`}
-              >
-                <Radio className="h-3.5 w-3.5" />
-                放映大厅
-              </button>
-              <button
-                onClick={() => onNavigate('/admin')}
-                className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-sm font-medium transition-colors cursor-pointer ${
-                  currentPath.startsWith('/admin')
-                    ? 'bg-zinc-800 text-white'
-                    : 'text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200'
-                }`}
-              >
-                <Shield className="h-3.5 w-3.5" />
-                管理后台
-              </button>
-            </nav>
-          </div>
+            <button
+              onClick={() => onNavigate('/admin')}
+              className={`flex flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-1.5 text-sm font-medium transition-colors cursor-pointer sm:flex-none ${
+                currentPath.startsWith('/admin')
+                  ? 'bg-zinc-800 text-white'
+                  : 'text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200'
+              }`}
+            >
+              <Shield className="h-3.5 w-3.5 shrink-0" />
+              管理后台
+            </button>
+          </nav>
 
           <button
             onClick={() => {
               setCfg(getEndpointConfig());
               setSettingsOpen(true);
             }}
-            className="flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-300 hover:border-zinc-700 hover:text-white transition-colors cursor-pointer"
+            className="order-2 ml-auto flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-300 hover:border-zinc-700 hover:text-white transition-colors cursor-pointer sm:order-3"
           >
-            <Settings className="h-3.5 w-3.5" />
+            <Settings className="h-3.5 w-3.5 shrink-0" />
             节点配置
           </button>
         </div>

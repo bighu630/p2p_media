@@ -182,10 +182,11 @@ export function HomePage({ onNavigate }: HomePageProps) {
                   </span>
                 </div>
                 <div className="truncate text-zinc-400">{node.publicUrl}</div>
-                <div className="flex items-center justify-between text-zinc-500 pt-1">
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-zinc-500 pt-1">
                   <span>后端 P2P 邻居: {node.peerCount}</span>
                   <span>缓存分片: {node.stats.cachedSegments}</span>
-                  <span>P2P 同步: {formatBytes(node.stats.p2pReceivedBytes)}</span>
+                  <span>P2P 分发: ↑{formatBytes(node.stats.p2pSentBytes)}</span>
+                  <span>P2P 接收: ↓{formatBytes(node.stats.p2pReceivedBytes)}</span>
                 </div>
               </div>
             ))}

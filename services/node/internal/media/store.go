@@ -133,6 +133,7 @@ type persistedMeta struct {
 type Store struct {
 	mu            sync.RWMutex
 	nodeID        string
+	role          string // origin | edge | hybrid — edge nodes never own channels
 	dataDir       string
 	maxCacheBytes int64
 	cacheUsed     int64
@@ -153,7 +154,7 @@ type Store struct {
 	cacheMisses      atomic.Int64
 }
 
-func NewStore(nodeID, dataDir string, maxCacheMB int) (*Store, error) {
+func NewStore(nodeID, role, dataDir string, maxCacheMB int) (*Store, error) {
 	if err := os.MkdirAll(filepath.Join(dataDir, "assets"), 0o755); err != nil {
 		return nil, err
 	}
@@ -168,6 +169,7 @@ func NewStore(nodeID, dataDir string, maxCacheMB int) (*Store, error) {
 
 	s := &Store{
 		nodeID:        nodeID,
+		role:          role,
 		dataDir:       dataDir,
 		maxCacheBytes: maxBytes,
 		channels:      make(map[string]*Channel),
@@ -180,20 +182,25 @@ func NewStore(nodeID, dataDir string, maxCacheMB int) (*Store, error) {
 
 	s.loadMeta()
 
-	// Ensure a default cinema room always exists for quick out-of-the-box onboarding
-	if _, ok := s.channels["cinema-1"]; !ok {
-		s.channels["cinema-1"] = &Channel{
-			ID:              "cinema-1",
-			Name:            "1号放映厅 · 经典影院",
-			Description:     "P2P 分布式同步观影主频道，支持上传影片定时直播或 OBS 推流",
-			SourceType:      SourceIdle,
-			Live:            false,
-			OriginNodeID:    nodeID,
-			StreamKey:       "live-" + randomHex(8),
-			UpdatedAt:       time.Now().UnixMilli(),
-			SegmentDuration: 2.0,
+	// Ensure a default cinema room always exists for quick out-of-the-box onboarding.
+	// Edge nodes never own channels: they mirror whatever the origin nodes gossip,
+	// otherwise their local placeholder would win last-writer-wins merges and mask
+	// the origin's live state.
+	if role != "edge" {
+		if _, ok := s.channels["cinema-1"]; !ok {
+			s.channels["cinema-1"] = &Channel{
+				ID:              "cinema-1",
+				Name:            "1号放映厅 · 经典影院",
+				Description:     "P2P 分布式同步观影主频道，支持上传影片定时直播或 OBS 推流",
+				SourceType:      SourceIdle,
+				Live:            false,
+				OriginNodeID:    nodeID,
+				StreamKey:       "live-" + randomHex(8),
+				UpdatedAt:       time.Now().UnixMilli(),
+				SegmentDuration: 2.0,
+			}
+			_ = s.saveMetaLocked()
 		}
-		_ = s.saveMetaLocked()
 	}
 
 	return s, nil
@@ -232,6 +239,11 @@ func (s *Store) PutChannel(ch *Channel) *Channel {
 	if ch.OriginNodeID == "" {
 		ch.OriginNodeID = s.nodeID
 	}
+	// A new broadcast epoch starts whenever a channel goes from idle to live:
+	// drop segments cached from the previous run.
+	if prev, ok := s.channels[ch.ID]; ok && ch.Live && !prev.Live {
+		s.clearChannelSegmentsLocked(ch.ID)
+	}
 	ch.UpdatedAt = time.Now().UnixMilli()
 
 	copied := *ch
@@ -249,10 +261,21 @@ func (s *Store) MergeRemoteChannel(ch *Channel) bool {
 	defer s.mu.Unlock()
 
 	existing, ok := s.channels[ch.ID]
-	if ok && existing.UpdatedAt >= ch.UpdatedAt {
-		return false
+	if ok {
+		// Never let an idle copy mask a channel that is live on its origin.
+		if existing.Live && !ch.Live {
+			return false
+		}
+		if existing.UpdatedAt >= ch.UpdatedAt && ch.Live == existing.Live {
+			return false
+		}
 	}
 	copied := *ch
+	// The origin restarted its broadcast (fresh StartedAt): cached segments are
+	// from the previous run and their filenames will be reused, so drop them.
+	if ok && ch.Live && existing.StartedAt != ch.StartedAt {
+		s.clearChannelSegmentsLocked(ch.ID)
+	}
 	// Never overwrite our local stream key with an empty key from gossip
 	if copied.StreamKey == "" && ok {
 		copied.StreamKey = existing.StreamKey
@@ -508,8 +531,31 @@ func (s *Store) GetPlaylist(channelID string) (string, bool) {
 func (s *Store) ClearChannelStream(channelID string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.clearChannelSegmentsLocked(channelID)
+}
+
+// clearChannelSegmentsLocked drops every cached segment of a channel. Segment
+// filenames restart at seg_000000.ts for every new broadcast, so keeping the old
+// ones would serve stale video for any filename the new stream has not produced yet.
+func (s *Store) clearChannelSegmentsLocked(channelID string) {
+	prefix := channelID + "/"
+	for key, elem := range s.lruMap {
+		if !strings.HasPrefix(key, prefix) {
+			continue
+		}
+		entry := elem.Value.(*lruEntry)
+		s.lruList.Remove(elem)
+		delete(s.lruMap, key)
+		s.cacheUsed -= int64(len(entry.seg.Data))
+	}
+	if s.cacheUsed < 0 {
+		s.cacheUsed = 0
+	}
 	delete(s.playlists, channelID)
 	delete(s.channelOrder, channelID)
+	if ch, ok := s.channels[channelID]; ok {
+		ch.LatestSeq = 0
+	}
 }
 
 func (s *Store) RecordP2PSent(n int64) {
@@ -558,6 +604,11 @@ func (s *Store) loadMeta() {
 		if ch.OriginNodeID == s.nodeID {
 			ch.Live = false
 			ch.SourceType = SourceIdle
+			// Edge nodes cannot own channels: a self-claimed record is a stale
+			// placeholder (old default room) that would mask the real origin's state.
+			if s.role == "edge" {
+				continue
+			}
 		}
 		s.channels[id] = ch
 	}
