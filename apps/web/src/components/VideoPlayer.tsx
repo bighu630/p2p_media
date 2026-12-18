@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import Hls from 'hls.js';
-import { History, MessageSquare, Radio, RefreshCw, RotateCcw } from 'lucide-react';
+import { History, Loader2, MessageSquare, Radio, RefreshCw, RotateCcw } from 'lucide-react';
 import { fetchChannelSegments, fetchTimelineDanmaku, formatMediaTime } from '../lib/api';
 import type { ChatMessage, PlaybackMode, PrefetchStatus } from '../types';
 import type { P2PEngine } from '../p2p/p2pEngine';
@@ -56,12 +56,22 @@ export function VideoPlayer({
   const lastMediaTimeRef = useRef<number>(-1);
   const onMediaTimeChangeRef = useRef(onMediaTimeChange);
   onMediaTimeChangeRef.current = onMediaTimeChange;
+  const segmentDurationRef = useRef(segmentDuration);
+  segmentDurationRef.current = segmentDuration;
 
   const [mode, setMode] = useState<PlaybackMode>('live');
   const modeRef = useRef<PlaybackMode>('live');
   modeRef.current = mode;
 
   const [status, setStatus] = useState<'loading' | 'playing' | 'offline'>('loading');
+  // Once playback has started in the current room session, never flash back to the
+  // full-screen "正在连接..." banner on node switches or transient network hiccups —
+  // show only a lightweight spinner while buffering and recover silently in background.
+  const [hasStarted, setHasStarted] = useState(false);
+  const hasStartedRef = useRef(false);
+  hasStartedRef.current = hasStarted;
+
+  const [isBuffering, setIsBuffering] = useState(false);
   const [liveLatency, setLiveLatency] = useState<number | null>(null);
   const [displayMediaTime, setDisplayMediaTime] = useState<number | null>(null);
   const [prefetchStatus, setPrefetchStatus] = useState<PrefetchStatus | null>(null);
@@ -71,30 +81,76 @@ export function VideoPlayer({
 
   const [danmakus, setDanmakus] = useState<DanmakuBubble[]>([]);
   const [reloadNonce, setReloadNonce] = useState(0);
+  // Only increments when admin genuinely switches to a DIFFERENT broadcast epoch
+  // (ignoring the initial undefined -> epoch hydration right after page load).
+  const [sourceSwitchNonce, setSourceSwitchNonce] = useState(0);
 
-  // Admin switched the room source (new epoch): every viewer follows the new source, in LIVE mode.
-  const epochRef = useRef<number | undefined>(channelEpoch);
+  // Reset session state only when switching to a different channel
   useEffect(() => {
-    const prev = epochRef.current;
-    epochRef.current = channelEpoch;
-    if (prev !== undefined && channelEpoch !== undefined && prev !== channelEpoch) {
-      if (modeRef.current !== 'live') setMode('live');
+    setHasStarted(false);
+    setIsBuffering(false);
+    setStatus('loading');
+    setMode('live');
+  }, [channelId]);
+
+  // Admin switched the room source (real epoch A -> epoch B): follow the new source in LIVE mode.
+  const knownEpochRef = useRef<number | undefined>(undefined);
+  useEffect(() => {
+    if (typeof channelEpoch !== 'number' || channelEpoch <= 0) return;
+    const prev = knownEpochRef.current;
+    knownEpochRef.current = channelEpoch;
+    if (prev !== undefined && prev !== channelEpoch) {
+      if (modeRef.current !== 'live') {
+        setMode('live');
+      } else {
+        setSourceSwitchNonce((n) => n + 1);
+      }
     }
   }, [channelEpoch]);
 
-  // Admin stopped the room: stop at once for everyone. Admin started it again: reconnect automatically.
+  // Admin stopped the room: stop at once for everyone. Admin started it again: reconnect cleanly.
   const liveRef = useRef(isLive);
   useEffect(() => {
     const prev = liveRef.current;
     liveRef.current = isLive;
     if (prev && !isLive) {
+      setHasStarted(false);
+      setIsBuffering(false);
       setStatus('offline');
       hlsRef.current?.stopLoad();
       videoRef.current?.pause();
-    } else if (!prev && isLive) {
+    } else if (!prev && isLive && !hasStartedRef.current) {
+      // Only reload if player isn't already playing (ignore initial null->channel hydration!)
       setReloadNonce((n) => n + 1);
     }
   }, [isLive]);
+
+  // Track native HTMLVideoElement buffering state for subtle spinner overlay
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video) return;
+    const onWaiting = () => {
+      if (hasStartedRef.current) setIsBuffering(true);
+    };
+    const onPlaying = () => {
+      setHasStarted(true);
+      setStatus('playing');
+      setIsBuffering(false);
+    };
+    const onCanPlay = () => {
+      setIsBuffering(false);
+    };
+    video.addEventListener('waiting', onWaiting);
+    video.addEventListener('stalled', onWaiting);
+    video.addEventListener('playing', onPlaying);
+    video.addEventListener('canplay', onCanPlay);
+    return () => {
+      video.removeEventListener('waiting', onWaiting);
+      video.removeEventListener('stalled', onWaiting);
+      video.removeEventListener('playing', onPlaying);
+      video.removeEventListener('canplay', onCanPlay);
+    };
+  }, []);
 
   const spawnBubble = useCallback((msg: ChatMessage) => {
     if (!msg.danmaku || !showDanmakuRef.current) return;
@@ -121,7 +177,7 @@ export function VideoPlayer({
     return () => {
       active = false;
     };
-  }, [channelId, channelEpoch, mode, reloadNonce]);
+  }, [channelId, channelEpoch, mode, reloadNonce, sourceSwitchNonce]);
 
   // Keep segment media-time map populated even in LIVE mode so sent danmaku get accurate mediaTimeSec
   useEffect(() => {
@@ -135,12 +191,12 @@ export function VideoPlayer({
       }
     };
     void syncSegmentMap();
-    const timer = window.setInterval(() => void syncSegmentMap(), 12_000);
+    const timer = window.setInterval(() => void syncSegmentMap(), 15_000);
     return () => {
       active = false;
       clearInterval(timer);
     };
-  }, [channelId, channelEpoch]);
+  }, [channelId, sourceSwitchNonce]);
 
   // Handle newly arriving live danmaku messages
   useEffect(() => {
@@ -195,7 +251,6 @@ export function VideoPlayer({
       // Detect seek / initial jump -> reset replay watermark without dumping skipped danmaku
       if (prevTime < 0 || Math.abs(currentMediaSec - prevTime) > 3.5) {
         if (prevTime >= 0 && currentMediaSec < prevTime) {
-          // User sought backwards: allow danmaku at/after the new position to replay again
           for (const item of timelineDanmakuRef.current) {
             if (typeof item.mediaTimeSec === 'number' && item.mediaTimeSec >= currentMediaSec - 0.5) {
               replayedIdsRef.current.delete(item.id);
@@ -231,7 +286,11 @@ export function VideoPlayer({
     if (!video || !p2pEngine || edges.length === 0) return;
 
     let cancelled = false;
-    setStatus('loading');
+    if (!hasStartedRef.current) {
+      setStatus('loading');
+    } else {
+      setIsBuffering(true);
+    }
     fragAnchorRef.current = null;
     lastMediaTimeRef.current = -1;
     replayedIdsRef.current.clear();
@@ -243,19 +302,39 @@ export function VideoPlayer({
     let prefetcher: SegmentPrefetcher | null = null;
     let hls: Hls | null = null;
     let retryTimer: number | null = null;
-    const scheduleRetry = () => {
-      // The room is still live (e.g. edge still catching up after a source switch):
-      // retry quietly instead of leaving the viewer on an error screen.
+    let consecutiveNetworkErrors = 0;
+
+    const scheduleSilentRecovery = () => {
       if (retryTimer !== null || cancelled) return;
-      retryTimer = window.setTimeout(() => {
-        retryTimer = null;
-        if (!cancelled && liveRef.current) setReloadNonce((n) => n + 1);
-      }, 4000);
+      consecutiveNetworkErrors += 1;
+
+      if (hasStartedRef.current) {
+        // Already playing: keep the video frame & show only the lightweight spinner.
+        // Try in-place hls.startLoad() silently first so existing buffer is preserved!
+        setIsBuffering(true);
+        const delayMs = consecutiveNetworkErrors <= 3 ? 1500 : 3500;
+        retryTimer = window.setTimeout(() => {
+          retryTimer = null;
+          if (cancelled || !liveRef.current) return;
+          if (hls && consecutiveNetworkErrors <= 4) {
+            hls.startLoad();
+          } else {
+            setReloadNonce((n) => n + 1);
+          }
+        }, delayMs);
+      } else {
+        // Not started yet: retry quietly while showing the initial waiting screen
+        setStatus('offline');
+        retryTimer = window.setTimeout(() => {
+          retryTimer = null;
+          if (!cancelled && liveRef.current) setReloadNonce((n) => n + 1);
+        }, 4000);
+      }
     };
 
     const bootPlayer = async () => {
       // In "从头开始播放" mode: first fetch server segment resource list and start sliding-window
-      // concurrent P2P + multi-node HTTP prefetcher so segments are pulled ahead aggressively.
+      // concurrent P2P + multi-node HTTP prefetcher so segments are pulled ahead cleanly.
       if (mode === 'from-start') {
         prefetcher = new SegmentPrefetcher({
           channelId,
@@ -303,10 +382,8 @@ export function VideoPlayer({
         hls.attachMedia(video);
 
         hls.on(Hls.Events.MANIFEST_PARSED, () => {
+          consecutiveNetworkErrors = 0;
           setStatus('playing');
-          // Let hls.js startPosition: 0 seek cleanly to the first fragment's actual PTS
-          // instead of forcing video.currentTime = 0 (which triggers an abort/stall when
-          // fragment 0's PTS is non-zero).
           void video.play().catch(() => {
             // Autoplay may be blocked until user clicks play
           });
@@ -317,7 +394,7 @@ export function VideoPlayer({
           if (Number.isFinite(sn)) {
             const mappedStart = segStartBySeqRef.current.get(sn);
             const mediaStartSec =
-              typeof mappedStart === 'number' ? mappedStart : sn * segmentDuration;
+              typeof mappedStart === 'number' ? mappedStart : sn * segmentDurationRef.current;
             fragAnchorRef.current = {
               sn,
               fragStart: data.frag.start,
@@ -328,7 +405,10 @@ export function VideoPlayer({
         });
 
         hls.on(Hls.Events.FRAG_BUFFERED, () => {
+          consecutiveNetworkErrors = 0;
+          setHasStarted(true);
           setStatus('playing');
+          setIsBuffering(false);
           if (typeof hls?.latency === 'number' && Number.isFinite(hls.latency)) {
             setLiveLatency(Math.round(hls.latency * 10) / 10);
           }
@@ -339,8 +419,7 @@ export function VideoPlayer({
             if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
               hls?.recoverMediaError();
             } else {
-              setStatus('offline');
-              scheduleRetry();
+              scheduleSilentRecovery();
             }
           }
         });
@@ -348,7 +427,9 @@ export function VideoPlayer({
         // Safari native HLS fallback
         video.src = streamUrl;
         video.addEventListener('loadedmetadata', () => {
+          setHasStarted(true);
           setStatus('playing');
+          setIsBuffering(false);
           if (mode === 'from-start') {
             video.currentTime = 0;
           }
@@ -367,7 +448,7 @@ export function VideoPlayer({
       hls?.destroy();
       hlsRef.current = null;
     };
-  }, [channelId, channelEpoch, p2pEngine, mode, reloadNonce, segmentDuration]);
+  }, [channelId, sourceSwitchNonce, p2pEngine, mode, reloadNonce]);
 
   const handlePlayFromStart = () => {
     replayedIdsRef.current.clear();
@@ -396,6 +477,9 @@ export function VideoPlayer({
     }
   };
 
+  // Show the full-screen blocking overlay ONLY before first playback or when room is genuinely stopped.
+  const showBlockingOverlay = (!hasStarted && status !== 'playing') || (!isLive && status === 'offline');
+
   return (
     <div className="overflow-hidden rounded-2xl border border-zinc-800 bg-black shadow-2xl">
       <div className="relative aspect-video w-full bg-zinc-950">
@@ -423,8 +507,17 @@ export function VideoPlayer({
           </div>
         )}
 
-        {/* Offline / Loading Overlay */}
-        {status !== 'playing' && (
+        {/* Lightweight Non-Blocking Buffering Spinner (after playback has started) */}
+        {!showBlockingOverlay && isBuffering && (
+          <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/20">
+            <div className="flex h-12 w-12 items-center justify-center rounded-full bg-zinc-950/75 text-white shadow-lg backdrop-blur-xs">
+              <Loader2 className="h-6 w-6 animate-spin text-indigo-400" />
+            </div>
+          </div>
+        )}
+
+        {/* Full-Screen Initial / Room-Offline Overlay */}
+        {showBlockingOverlay && (
           <div className="absolute inset-0 flex flex-col items-center justify-center bg-zinc-950/85 p-6 text-center backdrop-blur-xs">
             <Radio
               className={`mb-3 h-10 w-10 ${
@@ -464,14 +557,14 @@ export function VideoPlayer({
           >
             <span
               className={`h-2 w-2 rounded-full ${
-                status === 'playing'
+                status === 'playing' || hasStarted
                   ? mode === 'from-start'
                     ? 'bg-sky-400 animate-pulse'
                     : 'bg-emerald-400 animate-pulse'
                   : 'bg-zinc-600'
               }`}
             />
-            {status !== 'playing'
+            {!hasStarted && status !== 'playing'
               ? '等待信号'
               : mode === 'from-start'
                 ? '从头回看中'
