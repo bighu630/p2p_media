@@ -155,7 +155,7 @@ export function P2PStatsPanel({ stats }: P2PStatsPanelProps) {
                   p.state === 'open' ? 'bg-emerald-400' : 'bg-amber-400'
                 }`}
               />
-              {p.nickname} ({p.peerId.slice(-4)}) · 传出 {p.chunksShared} 片
+              {p.nickname} ({p.peerId.slice(-4)}) · 传出 {p.chunksShared} 块(64KB)
             </span>
           ))
         )}

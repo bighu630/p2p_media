@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	mathrand "math/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -460,8 +461,16 @@ func (m *Mesh) broadcastGossip(msg GossipMessage, excludePeerID string) {
 		return
 	}
 
+	// Shuffle peers before applying fanout cap so gossip spreads across the whole mesh
+	// instead of repeatedly fanning out only to the 4 lowest-latency peers.
+	shuffled := make([]PeerInfo, len(peers))
+	copy(shuffled, peers)
+	mathrand.Shuffle(len(shuffled), func(i, j int) {
+		shuffled[i], shuffled[j] = shuffled[j], shuffled[i]
+	})
+
 	sent := 0
-	for _, p := range peers {
+	for _, p := range shuffled {
 		if p.NodeID == excludePeerID || p.NodeID == m.cfg.NodeID {
 			continue
 		}
@@ -734,13 +743,30 @@ func (m *Mesh) orderedCandidatesFor(segKey string) []PeerInfo {
 		}
 	}
 
-	sortByLatency := func(list []PeerInfo) {
-		sort.Slice(list, func(i, j int) bool {
-			return list[i].LatencyMs < list[j].LatencyMs
+	// Prefer non-origin holders (edge/hybrid) over origin so edge nodes relay among
+	// themselves instead of all hammering the low-bandwidth origin, and shuffle within
+	// similar 50ms latency buckets to balance load evenly.
+	rankPeers := func(list []PeerInfo) {
+		mathrand.Shuffle(len(list), func(i, j int) {
+			list[i], list[j] = list[j], list[i]
+		})
+		sort.SliceStable(list, func(i, j int) bool {
+			roleRank := func(r string) int {
+				if r == "origin" {
+					return 1
+				}
+				return 0
+			}
+			ri, rj := roleRank(list[i].Role), roleRank(list[j].Role)
+			if ri != rj {
+				return ri < rj
+			}
+			bi, bj := list[i].LatencyMs/50, list[j].LatencyMs/50
+			return bi < bj
 		})
 	}
-	sortByLatency(knownHolders)
-	sortByLatency(others)
+	rankPeers(knownHolders)
+	rankPeers(others)
 
 	return append(knownHolders, others...)
 }

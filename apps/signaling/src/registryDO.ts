@@ -108,10 +108,22 @@ export class RegistryDO extends DurableObject<Env> {
     this.pruneExpired(now);
 
     const merged = new Map<string, PublicChannel>();
-    const edgeUrls: string[] = [];
+    const roleRank = (r: string) => (r === 'edge' ? 0 : r === 'hybrid' ? 1 : 2);
+    const sortedNodes = Array.from(this.nodes.values()).sort((a, b) => {
+      if (roleRank(a.role) !== roleRank(b.role)) {
+        return roleRank(a.role) - roleRank(b.role);
+      }
+      return a.nodeId.localeCompare(b.nodeId);
+    });
 
-    for (const node of this.nodes.values()) {
-      edgeUrls.push(node.publicUrl);
+    const edgeUrls: string[] = [];
+    const originFallbackUrls: string[] = [];
+    for (const node of sortedNodes) {
+      if (node.role === 'origin') {
+        originFallbackUrls.push(node.publicUrl);
+      } else {
+        edgeUrls.push(node.publicUrl);
+      }
       for (const ch of node.channels) {
         const prev = merged.get(ch.id);
         if (!prev || ch.updatedAt > prev.updatedAt || (ch.live && !prev.live)) {
@@ -119,6 +131,8 @@ export class RegistryDO extends DurableObject<Env> {
         }
       }
     }
+    // Keep pure origin nodes strictly at the end as emergency fallback when edges exist
+    const orderedEdgeUrls = [...edgeUrls, ...originFallbackUrls];
 
     const channels = Array.from(merged.values()).sort((a, b) => {
       if (a.live !== b.live) return a.live ? -1 : 1;
@@ -127,7 +141,7 @@ export class RegistryDO extends DurableObject<Env> {
 
     return Response.json({
       channels,
-      edgeNodes: edgeUrls,
+      edgeNodes: orderedEdgeUrls,
       nodeCount: this.nodes.size,
       timestamp: now,
     });

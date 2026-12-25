@@ -48,9 +48,8 @@ export function WatchPage({ channelId, onNavigate }: WatchPageProps) {
       const found = res.channels.find((c) => c.id === channelId) || null;
       setChannel(found);
       if (res.edgeNodes.length > 0) {
-        // Keep the list stable (deduped + sorted): a new array identity on every poll
-        // is unnecessary churn; the player reads it through a ref and never restarts.
-        const next = Array.from(new Set(res.edgeNodes)).sort();
+        // Preserve RegistryDO role-priority order (edge > hybrid > origin) while deduping.
+        const next = Array.from(new Set(res.edgeNodes));
         setEdgeNodes((prev) => (prev.join(',') === next.join(',') ? prev : next));
       }
 

@@ -4,8 +4,7 @@ import type { P2PEngine } from './p2pEngine';
 
 const WINDOW_AHEAD = 36;
 const CONCURRENCY = 2;
-const FETCH_TIMEOUT_MS = 10_000;
-const FAILURE_COOLDOWN_MS = 6_000;
+const FAILURE_COOLDOWN_MS = 5_000;
 
 export interface PrefetcherOptions {
   channelId: string;
@@ -17,11 +16,8 @@ export interface PrefetcherOptions {
 
 /**
  * Sliding-window concurrent segment prefetcher for "从头开始播放" (From-Start / DVR mode).
- * - Pulls the server segment resource list first, then prefetches segments ahead of the
- *   current playback position via WebRTC P2P peers first, falling back to single-node
- *   round-robin HTTP (no aggressive hedging) with hard timeouts and failure backoff.
- * - Automatically yields whenever hls.js is actively fetching an urgent playback segment
- *   so background prefetching never starves the video player's connection pool.
+ * Uses P2PEngine.acquireSegment (RoomDO single-fetcher election + 64 KiB piece-level WebRTC
+ * swarming) so multiple DVR viewers share segments evenly without dogpiling the origin server.
  */
 export class SegmentPrefetcher {
   private segments: SegmentResource[] = [];
@@ -56,7 +52,7 @@ export class SegmentPrefetcher {
       if (!this.stopped) {
         void this.refreshManifest().then(() => this.schedulePump());
       }
-    }, 15_000);
+    }, 30_000);
 
     return manifest;
   }
@@ -119,7 +115,6 @@ export class SegmentPrefetcher {
 
   private pump(): void {
     if (this.stopped) return;
-    // Yield to hls.js foreground segment loads so playback never competes for sockets
     if (this.opts.engine.isForegroundLoading()) return;
 
     const now = Date.now();
@@ -145,15 +140,14 @@ export class SegmentPrefetcher {
       this.activeWorkers += 1;
       this.inProgress.add(next.filename);
 
-      void this.prefetchOne(next)
-        .finally(() => {
-          this.inProgress.delete(next.filename);
-          this.activeWorkers -= 1;
-          this.emitStatus();
-          if (!this.stopped) {
-            this.schedulePump();
-          }
-        });
+      void this.prefetchOne(next).finally(() => {
+        this.inProgress.delete(next.filename);
+        this.activeWorkers -= 1;
+        this.emitStatus();
+        if (!this.stopped) {
+          this.schedulePump();
+        }
+      });
     }
 
     if (hasDeferredRetry && this.retryTimer === null && !this.stopped) {
@@ -167,56 +161,12 @@ export class SegmentPrefetcher {
   private async prefetchOne(seg: SegmentResource): Promise<void> {
     if (this.stopped || this.opts.engine.cache.has(seg.filename)) return;
 
-    const result = await this.opts.engine.dedupFetch(seg.filename, async () => {
-      if (this.stopped) return null;
-
-      // 1. Try connected WebRTC P2P peers first
-      try {
-        const p2pData = await this.opts.engine.fetchSegmentFromPeers(seg.filename, 1800);
-        if (this.stopped) return null;
-        if (p2pData && p2pData.byteLength > 0) {
-          this.opts.engine.recordP2PDownload(seg.filename, p2pData);
-          return p2pData;
-        }
-      } catch {
-        // fall through to backend HTTP nodes
-      }
-
-      if (this.stopped) return null;
-
-      // 2. Sequential round-robin across backend nodes with hard 10s per-attempt timeout
-      // (no parallel hedging in background prefetch so browser sockets stay uncongested).
-      const edges = Array.from(new Set(this.opts.getEdgeNodes().filter(Boolean)));
-      if (edges.length === 0) return null;
-
-      const offset = edges.length > 1 ? Math.abs(seg.seq) % edges.length : 0;
-      const rotated = [...edges.slice(offset), ...edges.slice(0, offset)];
-
-      for (const edge of rotated) {
-        if (this.stopped) return null;
-        const ctrl = new AbortController();
-        const onParentAbort = () => ctrl.abort();
-        this.abortController.signal.addEventListener('abort', onParentAbort, { once: true });
-        const timer = window.setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
-
-        try {
-          const url = `${edge.replace(/\/+$/, '')}/hls/${encodeURIComponent(this.opts.channelId)}/${encodeURIComponent(seg.filename)}`;
-          const resp = await fetch(url, { signal: ctrl.signal });
-          if (!resp.ok) continue;
-          const buf = await resp.arrayBuffer();
-          if (!buf.byteLength) continue;
-          if (this.stopped) return null;
-          this.opts.engine.setActiveEdgeNode(edge);
-          this.opts.engine.recordHttpDownload(seg.filename, buf);
-          return buf;
-        } catch {
-          // try next edge node
-        } finally {
-          clearTimeout(timer);
-          this.abortController.signal.removeEventListener('abort', onParentAbort);
-        }
-      }
-      return null;
+    const result = await this.opts.engine.acquireSegment(seg.filename, {
+      channelId: this.opts.channelId,
+      seq: seg.seq,
+      edgeNodes: this.opts.getEdgeNodes(),
+      urgent: false,
+      signal: this.abortController.signal,
     });
 
     if (!result && !this.stopped) {

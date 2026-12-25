@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -212,7 +213,8 @@ func (s *Server) handleHLSSegment(w http.ResponseWriter, r *http.Request) {
 
 	s.store.RecordHTTPServed(int64(len(seg.Data)))
 	w.Header().Set("Content-Type", seg.ContentType)
-	w.Header().Set("Cache-Control", "public, max-age=60")
+	w.Header().Set("Content-Length", strconv.Itoa(len(seg.Data)))
+	w.Header().Set("Cache-Control", "public, max-age=300")
 	w.Header().Set("X-Served-By", s.cfg.NodeID)
 	w.Header().Set("X-Cache-Status", cacheStatus)
 	if seg.FetchedViaP2P {
@@ -684,7 +686,7 @@ func corsMiddleware(next http.Handler) http.Handler {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Stream-Key, X-P2P-Secret")
-		w.Header().Set("Access-Control-Expose-Headers", "X-Served-By, X-Cache-Status, X-P2P-Fetched")
+		w.Header().Set("Access-Control-Expose-Headers", "Content-Length, X-Served-By, X-Cache-Status, X-P2P-Fetched")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return

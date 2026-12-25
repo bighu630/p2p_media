@@ -82,6 +82,8 @@ export interface PeerAttachment {
   joinedAt: number;
 }
 
+export type PlaybackMode = 'live' | 'from-start';
+
 export type ClientToRoomMessage =
   | {
       type: 'signal';
@@ -92,6 +94,49 @@ export type ClientToRoomMessage =
   | {
       type: 'have';
       segmentId: string;
+      partial?: boolean;
+      totalBytes?: number;
+      totalPieces?: number;
+    }
+  | {
+      type: 'claim_segment';
+      claimId: number;
+      segmentId: string;
+      openPeers?: string[];
+      urgent?: boolean;
+      retried?: boolean;
+      epoch?: number;
+    }
+  | {
+      type: 'release_claim';
+      segmentId: string;
+    }
+  | {
+      type: 'peer_state';
+      mode: PlaybackMode;
+      seq: number;
+      openPeers: string[];
+    }
+  | {
+      type: 'need_peers';
+      exclude?: string[];
+      mode?: PlaybackMode;
+      seq?: number;
+    }
+  | {
+      type: 'playlist_req';
+      reqId: number;
+      kind: 'live' | 'dvr';
+      forceHttp?: boolean;
+      epoch?: number;
+    }
+  | {
+      type: 'playlist_pub';
+      kind: 'live' | 'dvr';
+      text?: string;
+      edgeUrl?: string;
+      failed?: boolean;
+      epoch?: number;
     }
   | {
       type: 'chat';

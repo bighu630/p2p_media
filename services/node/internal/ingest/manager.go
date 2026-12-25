@@ -342,8 +342,8 @@ func (m *Manager) spawnVODVirtualLiveJob(
 				entry:         cur,
 				discontinuity: discontinuity,
 			})
-			if len(liveWindow) > 8 {
-				liveWindow = liveWindow[len(liveWindow)-8:]
+			if len(liveWindow) > 15 {
+				liveWindow = liveWindow[len(liveWindow)-15:]
 			}
 
 			firstMediaSeq := liveSeq - int64(len(liveWindow)) + 1
@@ -475,7 +475,7 @@ func (m *Manager) StartRTMPListen(channelID string, opts LiveListenOptions) (*Jo
 	args = append(args,
 		"-f", "hls",
 		"-hls_time", "2",
-		"-hls_list_size", "8",
+		"-hls_list_size", "15",
 		"-hls_flags", "delete_segments+independent_segments+temp_file+omit_endlist",
 		"-hls_segment_filename", segmentPattern,
 		playlistPath,
@@ -532,7 +532,7 @@ func (m *Manager) StartSRTListen(channelID string, opts LiveListenOptions) (*Job
 	args = append(args,
 		"-f", "hls",
 		"-hls_time", "2",
-		"-hls_list_size", "8",
+		"-hls_list_size", "15",
 		"-hls_flags", "delete_segments+independent_segments+temp_file+omit_endlist",
 		"-hls_segment_filename", segmentPattern,
 		playlistPath,

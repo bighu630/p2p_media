@@ -1024,8 +1024,8 @@ func (s *Store) GetPlaylist(channelID string) (string, bool) {
 		return "", false
 	}
 	start := 0
-	if len(timeline) > 8 {
-		start = len(timeline) - 8
+	if len(timeline) > 15 {
+		start = len(timeline) - 15
 	}
 	return buildHLSPlaylist(timeline[start:]), true
 }

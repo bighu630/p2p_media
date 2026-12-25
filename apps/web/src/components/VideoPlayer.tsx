@@ -191,8 +191,10 @@ export function VideoPlayer({
     };
   }, [channelId, channelEpoch, mode, reloadNonce, sourceSwitchNonce]);
 
-  // Keep segment media-time map populated even in LIVE mode so sent danmaku get accurate mediaTimeSec
+  // Keep segment media-time map populated in LIVE mode for danmaku timestamps
+  // (polled gently every 60s to avoid hitting low-bandwidth origin servers)
   useEffect(() => {
+    if (mode !== 'live') return;
     let active = true;
     const syncSegmentMap = async () => {
       const manifest = await fetchChannelSegments(edgeNodesRef.current, channelId);
@@ -205,12 +207,17 @@ export function VideoPlayer({
       }
     };
     void syncSegmentMap();
-    const timer = window.setInterval(() => void syncSegmentMap(), 15_000);
+    const timer = window.setInterval(() => void syncSegmentMap(), 60_000);
     return () => {
       active = false;
       clearInterval(timer);
     };
-  }, [channelId, sourceSwitchNonce]);
+  }, [channelId, mode, sourceSwitchNonce]);
+
+  // Keep P2PEngine aware of current playback mode & broadcast epoch for smart neighbor matching
+  useEffect(() => {
+    p2pEngine?.setPlaybackState(mode, fragAnchorRef.current?.sn ?? 0, channelEpoch);
+  }, [p2pEngine, mode, channelEpoch]);
 
   // Handle newly arriving live danmaku messages
   useEffect(() => {
@@ -375,6 +382,7 @@ export function VideoPlayer({
 
       if (Hls.isSupported()) {
         const CustomLoader = createHlsP2PLoader({
+          channelId,
           engine: p2pEngine,
           getEdgeNodes: () => edgeNodesRef.current,
         });
@@ -382,12 +390,15 @@ export function VideoPlayer({
         hls = new Hls({
           lowLatencyMode: false,
           startPosition: mode === 'from-start' ? 0 : -1,
-          liveSyncDurationCount: 3,
+          // Stay ~6 segments (12s) behind live edge inside the 15-segment (30s) live window
+          // so the WebRTC piece swarm has ample time to diffuse each segment from 1 HTTP seeder
+          // to the entire room before any viewer's decoder needs it.
+          liveSyncDurationCount: 6,
           // In from-start mode never auto-jump viewer forward to live edge!
-          liveMaxLatencyDurationCount: mode === 'from-start' ? Infinity : 20,
-          maxBufferLength: mode === 'from-start' ? 60 : 30,
+          liveMaxLatencyDurationCount: mode === 'from-start' ? Infinity : 15,
+          maxBufferLength: mode === 'from-start' ? 60 : 36,
           maxMaxBufferLength: 120,
-          backBufferLength: mode === 'from-start' ? 60 : 20,
+          backBufferLength: mode === 'from-start' ? 60 : 30,
           nudgeOffset: 0.2,
           nudgeMaxRetry: 8,
           loader: CustomLoader as unknown as typeof Hls.DefaultConfig.loader,
@@ -424,6 +435,7 @@ export function VideoPlayer({
               mediaStartSec,
             };
             prefetcherRef.current?.updateCurrentSeq(sn);
+            p2pEngine.setPlaybackState(modeRef.current, sn, channelEpoch);
           }
         });
 
