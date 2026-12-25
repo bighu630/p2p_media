@@ -629,6 +629,25 @@ func (m *Manager) Stop(channelID string) {
 	}
 }
 
+// StopLocal cancels this node's ingest job for the channel without touching the
+// channel state (used when another node takes the channel over).
+func (m *Manager) StopLocal(channelID string) {
+	m.mu.Lock()
+	job, ok := m.jobs[channelID]
+	if ok {
+		delete(m.jobs, channelID)
+	}
+	m.mu.Unlock()
+	if !ok {
+		return
+	}
+	job.cancel()
+	select {
+	case <-job.done:
+	case <-time.After(3 * time.Second):
+	}
+}
+
 func (m *Manager) StopAll() {
 	m.mu.Lock()
 	ids := make([]string, 0, len(m.jobs))

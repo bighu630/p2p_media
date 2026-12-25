@@ -27,6 +27,9 @@ type Config struct {
 	DemandPrefetch   bool
 	RTMPPort         int
 	SRTPort          int
+	// IngestPublicHost is the host:port hostname clients should push RTMP/SRT to.
+	// Empty when this node has no publicly reachable ingest ports.
+	IngestPublicHost string
 }
 
 func Load() *Config {
@@ -57,6 +60,7 @@ func Load() *Config {
 	flag.BoolVar(&cfg.DemandPrefetch, "demand-prefetch", envBool("DEMAND_PREFETCH", true), "Only prefetch live segments when this node has active viewers (saves idle P2P bandwidth)")
 	flag.IntVar(&cfg.RTMPPort, "rtmp-port", envInt("RTMP_PORT", 1935), "RTMP ingest listen port")
 	flag.IntVar(&cfg.SRTPort, "srt-port", envInt("SRT_PORT", 9000), "SRT ingest listen port")
+	flag.StringVar(&cfg.IngestPublicHost, "ingest-public-host", envOr("INGEST_PUBLIC_HOST", ""), "Public host clients push RTMP/SRT to (empty = not publicly reachable)")
 	flag.Parse()
 
 	cfg.PublicURL = strings.TrimRight(cfg.PublicURL, "/")

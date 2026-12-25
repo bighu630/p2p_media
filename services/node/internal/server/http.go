@@ -108,6 +108,7 @@ func (s *Server) handleNodeInfo(w http.ResponseWriter, r *http.Request) {
 		"ffmpegAvailable": s.ingest.FFmpegAvailable(),
 		"rtmpPort":        s.cfg.RTMPPort,
 		"srtPort":         s.cfg.SRTPort,
+		"ingestHost":      s.cfg.IngestPublicHost,
 		"peers":           s.mesh.ListPeers(),
 		"stats":           s.store.Stats(),
 	})
@@ -363,6 +364,7 @@ func (s *Server) handleAdminCluster(w http.ResponseWriter, r *http.Request) {
 		"ffmpegAvailable": s.ingest.FFmpegAvailable(),
 		"rtmpPort":        s.cfg.RTMPPort,
 		"srtPort":         s.cfg.SRTPort,
+		"ingestHost":      s.cfg.IngestPublicHost,
 		"peers":           s.mesh.ListPeers(),
 		"jobs":            s.ingest.ListJobs(),
 		"stats":           s.store.Stats(),

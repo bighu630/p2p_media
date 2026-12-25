@@ -123,6 +123,7 @@ export class AdminClient {
       ffmpegAvailable: boolean;
       rtmpPort: number;
       srtPort: number;
+      ingestHost: string;
       peers: BackendNode['peers'];
       jobs: IngestJob[];
       stats: NodeStats;
