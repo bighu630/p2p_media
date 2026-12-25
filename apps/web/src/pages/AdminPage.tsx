@@ -55,6 +55,7 @@ export function AdminPage({ onNavigate }: AdminPageProps) {
     ffmpegAvailable: boolean;
     rtmpPort: number;
     srtPort: number;
+    ingestHost: string;
     peers: BackendNode['peers'];
     stats: NodeStats;
   } | null>(null);
@@ -198,6 +199,7 @@ export function AdminPage({ onNavigate }: AdminPageProps) {
         ffmpegAvailable: cl.ffmpegAvailable,
         rtmpPort: cl.rtmpPort,
         srtPort: cl.srtPort,
+        ingestHost: cl.ingestHost || '',
         peers: cl.peers,
         stats: cl.stats,
       });
@@ -425,8 +427,11 @@ export function AdminPage({ onNavigate }: AdminPageProps) {
     }
   })();
 
-  const rtmpServer = `rtmp://${hostName}:${clusterInfo?.rtmpPort ?? 1935}/live`;
-  const srtPushUrl = `srt://${hostName}:${clusterInfo?.srtPort ?? 9000}?mode=caller&streamid=${selectedChannel?.streamKey || ''}`;
+  // RTMP/SRT are raw TCP/UDP and cannot traverse Cloudflare Tunnel (HTTP only):
+  // prefer the node's publicly reachable ingest host when it advertises one.
+  const ingestHost = clusterInfo?.ingestHost || hostName;
+  const rtmpServer = `rtmp://${ingestHost}:${clusterInfo?.rtmpPort ?? 1935}/live`;
+  const srtPushUrl = `srt://${ingestHost}:${clusterInfo?.srtPort ?? 9000}?mode=caller&streamid=${selectedChannel?.streamKey || ''}`;
   const ffmpegHttpPushCmd = `ffmpeg -re -i movie.mp4 -c:v libx264 -preset veryfast -g 48 -c:a aac -f hls -hls_time 2 -hls_list_size 8 -method PUT -headers "X-Stream-Key: ${selectedChannel?.streamKey || 'YOUR_KEY'}\\r\\n" -hls_segment_filename "${targetNodeUrl.replace(/\/+$/, '')}/api/v1/ingest/${selectedChannelId}/segment/seg_%06d.ts" "${targetNodeUrl.replace(/\/+$/, '')}/api/v1/ingest/${selectedChannelId}/playlist"`;
 
   if (authed === null) {
@@ -762,6 +767,14 @@ export function AdminPage({ onNavigate }: AdminPageProps) {
               <h2 className="text-sm font-semibold text-white">直播协议推流接入 (OBS / FFmpeg)</h2>
               <span className="font-mono text-[11px] text-indigo-300">目标: #{selectedChannelId}</span>
             </div>
+
+            {clusterInfo && !clusterInfo.ingestHost && (
+              <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] leading-relaxed text-amber-200">
+                当前目标节点没有公网推流入口：Cloudflare Tunnel 只转发 HTTP(S)，RTMP / SRT 裸端口穿不过去。
+                请在「节点配置」里切换到已开放推流端口的节点（如 node3）再启动监听；或直接用下面的
+                <span className="font-semibold"> HTTP HLS PUT 推流命令</span>（走 HTTPS，任何节点都可用）。
+              </div>
+            )}
 
             <label className="flex items-center gap-2 text-xs text-zinc-300 cursor-pointer">
               <input

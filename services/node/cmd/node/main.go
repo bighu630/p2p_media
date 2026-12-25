@@ -27,6 +27,7 @@ func main() {
 
 	mesh := p2p.NewMesh(cfg, store)
 	ingMgr := ingest.NewManager(cfg, store, mesh)
+	mesh.OnRemoteTakeover = func(channelID string) { ingMgr.StopLocal(channelID) }
 	scheduler := ingest.NewScheduler(store, ingMgr, mesh)
 	reporter := signaling.NewReporter(cfg, store, mesh, ingMgr)
 	srv := server.New(cfg, store, mesh, ingMgr)

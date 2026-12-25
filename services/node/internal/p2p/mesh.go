@@ -82,6 +82,10 @@ type Mesh struct {
 
 	inflightMu sync.Mutex
 	inflight   map[string]*inflightCall
+
+	// OnRemoteTakeover is called when gossip says another node now owns a channel
+	// (OriginNodeID changed), so a local ingest job for it must stop.
+	OnRemoteTakeover func(channelID string)
 }
 
 func NewMesh(cfg *config.Config, store *media.Store) *Mesh {
@@ -235,6 +239,7 @@ func (m *Mesh) DialPeer(ctx context.Context, peerURL string) error {
 
 	for _, ch := range hs.Channels {
 		m.store.MergeRemoteChannel(ch)
+		m.notifyTakeover(ch)
 	}
 
 	// Transitive peer discovery: dial newly discovered peers
@@ -260,6 +265,7 @@ func (m *Mesh) HandleHandshake(req HandshakeRequest) HandshakeResponse {
 	}
 	for _, ch := range req.Channels {
 		m.store.MergeRemoteChannel(ch)
+		m.notifyTakeover(ch)
 	}
 	for _, p := range req.Peers {
 		if p.NodeID != "" && p.NodeID != m.cfg.NodeID && p.P2PURL != m.cfg.P2PURL && !m.HasPeer(p.NodeID) {
@@ -392,6 +398,18 @@ func (m *Mesh) AnnounceSegmentMeta(ch *media.Channel, seg *media.Segment, size i
 	go m.broadcastGossip(msg, "")
 }
 
+// notifyTakeover tells the ingest manager that another node now owns this channel
+// (its OriginNodeID changed), so a local ingest job must stop instead of fighting
+// over the same channel.
+func (m *Mesh) notifyTakeover(ch *media.Channel) {
+	if ch == nil || !ch.Live || ch.OriginNodeID == "" || ch.OriginNodeID == m.cfg.NodeID {
+		return
+	}
+	if m.OnRemoteTakeover != nil {
+		m.OnRemoteTakeover(ch.ID)
+	}
+}
+
 func (m *Mesh) HandleGossip(msg GossipMessage) {
 	if msg.MsgID == "" || msg.SenderID == m.cfg.NodeID {
 		return
@@ -410,6 +428,7 @@ func (m *Mesh) HandleGossip(msg GossipMessage) {
 
 	if msg.Channel != nil {
 		m.store.MergeRemoteChannel(msg.Channel)
+		m.notifyTakeover(msg.Channel)
 	}
 
 	if msg.Type == GossipSegmentAnnounce && msg.Segment != nil {
