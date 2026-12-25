@@ -78,7 +78,7 @@ export function Navbar({ currentPath, onNavigate }: NavbarProps) {
   return (
     <>
       <header className="sticky top-0 z-40 border-b border-zinc-800/80 bg-zinc-950/90 backdrop-blur">
-        <div className="mx-auto flex max-w-7xl flex-wrap items-center gap-x-3 gap-y-1.5 px-4 py-2 sm:h-14 sm:flex-nowrap sm:gap-x-6 sm:py-0">
+        <div className="mx-auto flex max-w-[1600px] flex-wrap items-center gap-x-3 gap-y-1.5 px-4 py-2 sm:h-14 sm:flex-nowrap sm:gap-x-6 sm:py-0">
           <button
             onClick={() => onNavigate('/')}
             className="order-1 flex shrink-0 items-center gap-2 whitespace-nowrap text-[15px] font-semibold tracking-tight text-white hover:text-indigo-400 transition-colors cursor-pointer sm:text-base"
