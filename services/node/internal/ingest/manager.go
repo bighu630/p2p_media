@@ -33,9 +33,10 @@ type JobInfo struct {
 }
 
 type activeJob struct {
-	info   JobInfo
-	cancel context.CancelFunc
-	done   chan struct{}
+	info        JobInfo
+	vodCacheKey string
+	cancel      context.CancelFunc
+	done        chan struct{}
 }
 
 type Manager struct {
@@ -72,6 +73,19 @@ func (m *Manager) ListJobs() []JobInfo {
 	out := make([]JobInfo, 0, len(m.jobs))
 	for _, j := range m.jobs {
 		out = append(out, j.info)
+	}
+	return out
+}
+
+// ActiveVODCacheKeys returns the set of vod-cache directory names currently in use by running jobs.
+func (m *Manager) ActiveVODCacheKeys() map[string]bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make(map[string]bool, len(m.jobs))
+	for _, j := range m.jobs {
+		if j.vodCacheKey != "" {
+			out[j.vodCacheKey] = true
+		}
 	}
 	return out
 }
@@ -114,6 +128,7 @@ func (m *Manager) StartVODLive(channelID string, opts VODLiveOptions) (*JobInfo,
 	if opts.Transcode {
 		variant = "x264"
 	}
+	vodCacheKey := m.store.VODCacheKey(asset.ID, variant)
 	cacheDir := m.store.VODCacheDir(asset.ID, variant)
 	vodPlaylistPath := filepath.Join(cacheDir, "vod.m3u8")
 
@@ -140,14 +155,15 @@ func (m *Manager) StartVODLive(channelID string, opts VODLiveOptions) (*JobInfo,
 	ch = m.store.PutChannel(ch)
 	m.mesh.AnnounceChannel(ch)
 
-	info := m.spawnVODVirtualLiveJob(ch, asset, cacheDir, vodPlaylistPath, alreadySliced, opts)
+	info := m.spawnVODVirtualLiveJob(ch, asset, vodCacheKey, cacheDir, vodPlaylistPath, alreadySliced, opts)
+	go m.store.CleanupDisk(m.ActiveVODCacheKeys())
 	return &info, nil
 }
 
 func (m *Manager) spawnVODVirtualLiveJob(
 	ch *media.Channel,
 	asset *media.Asset,
-	cacheDir, vodPlaylistPath string,
+	vodCacheKey, cacheDir, vodPlaylistPath string,
 	alreadySliced bool,
 	opts VODLiveOptions,
 ) JobInfo {
@@ -161,17 +177,26 @@ func (m *Manager) spawnVODVirtualLiveJob(
 			StartedAt:  time.Now().UnixMilli(),
 			Running:    true,
 		},
-		cancel: cancel,
-		done:   make(chan struct{}),
+		vodCacheKey: vodCacheKey,
+		cancel:      cancel,
+		done:        make(chan struct{}),
 	}
 
 	m.mu.Lock()
 	m.jobs[ch.ID] = job
 	m.mu.Unlock()
 
+	slicerDone := make(chan struct{})
+
 	go func() {
 		defer close(job.done)
-		defer cancel()
+		defer func() {
+			cancel()
+			<-slicerDone
+			if !alreadySliced && !isVODCacheComplete(vodPlaylistPath) {
+				_ = os.RemoveAll(cacheDir)
+			}
+		}()
 
 		var (
 			entriesMu    sync.RWMutex
@@ -224,6 +249,7 @@ func (m *Manager) spawnVODVirtualLiveJob(
 
 		// Phase 1: Ensure the movie is sliced once (background goroutine so playback starts within ~1s!)
 		if alreadySliced {
+			close(slicerDone)
 			syncCacheDir()
 			entriesMu.Lock()
 			slicingDone = true
@@ -252,6 +278,7 @@ func (m *Manager) spawnVODVirtualLiveJob(
 			)
 
 			go func() {
+				defer close(slicerDone)
 				log.Printf("[vod:%s] starting single-pass VOD slicer: %s %s", ch.ID, m.ffmpegPath, strings.Join(args, " "))
 				cmd := exec.CommandContext(ctx, m.ffmpegPath, args...)
 				cmd.Stdout = os.Stdout
@@ -423,7 +450,9 @@ func (m *Manager) spawnVODVirtualLiveJob(
 		if latest, exists := m.store.GetChannel(ch.ID); exists && latest.OriginNodeID == m.cfg.NodeID && latest.StartedAt == ch.StartedAt {
 			latest.Live = false
 			latest.SourceType = media.SourceIdle
+			latest.CurrentAssetID = ""
 			latest = m.store.PutChannel(latest)
+			m.store.ClearChannelStream(ch.ID)
 			m.mesh.AnnounceChannel(latest)
 		}
 	}()
@@ -646,6 +675,7 @@ func (m *Manager) StopLocal(channelID string) {
 	case <-job.done:
 	case <-time.After(3 * time.Second):
 	}
+	m.store.ClearChannelLiveDir(channelID)
 }
 
 func (m *Manager) StopAll() {
@@ -712,7 +742,9 @@ func (m *Manager) spawnFFmpegJob(ch *media.Channel, srcType media.SourceType, as
 		if latest, exists := m.store.GetChannel(ch.ID); exists && latest.OriginNodeID == m.cfg.NodeID && latest.StartedAt == ch.StartedAt {
 			latest.Live = false
 			latest.SourceType = media.SourceIdle
+			latest.CurrentAssetID = ""
 			latest = m.store.PutChannel(latest)
+			m.store.ClearChannelStream(ch.ID)
 			m.mesh.AnnounceChannel(latest)
 		}
 	}()

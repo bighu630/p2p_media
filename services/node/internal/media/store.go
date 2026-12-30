@@ -2,10 +2,12 @@ package media
 
 import (
 	"container/list"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
@@ -26,8 +28,14 @@ const (
 )
 
 const (
-	// DefaultLiveWindowSec keeps ~10 minutes of live segments for DVR / time-shift playback.
-	DefaultLiveWindowSec = 600.0
+	// DefaultLiveWindowSec keeps ~5 minutes of live segments for DVR / time-shift playback.
+	DefaultLiveWindowSec = 300.0
+	// DefaultMaxDiskCacheMB bounds on-disk segment cache on origin/hybrid nodes.
+	DefaultMaxDiskCacheMB = 512
+	// DefaultEdgeMaxDiskCacheMB bounds on-disk segment cache on edge nodes.
+	DefaultEdgeMaxDiskCacheMB = 256
+	// DefaultMaxVODCacheMB bounds inactive on-disk VOD slice caches.
+	DefaultMaxVODCacheMB = 1024
 	// MaxVODSegments caps VOD retention (~8 hours at 2s segments) to guard disk bounds.
 	MaxVODSegments = 14400
 )
@@ -188,20 +196,30 @@ type SegmentMeta struct {
 }
 
 type StatsSnapshot struct {
-	OriginBytes      int64 `json:"originBytes"`
-	P2PReceivedBytes int64 `json:"p2pReceivedBytes"`
-	P2PSentBytes     int64 `json:"p2pSentBytes"`
-	HTTPServedBytes  int64 `json:"httpServedBytes"`
-	CacheHits        int64 `json:"cacheHits"`
-	CacheMisses      int64 `json:"cacheMisses"`
-	CachedSegments   int   `json:"cachedSegments"`
-	CacheUsedBytes   int64 `json:"cacheUsedBytes"`
-	CacheMaxBytes    int64 `json:"cacheMaxBytes"`
+	OriginBytes        int64 `json:"originBytes"`
+	P2PReceivedBytes   int64 `json:"p2pReceivedBytes"`
+	P2PSentBytes       int64 `json:"p2pSentBytes"`
+	HTTPServedBytes    int64 `json:"httpServedBytes"`
+	CacheHits          int64 `json:"cacheHits"`
+	CacheMisses        int64 `json:"cacheMisses"`
+	CachedSegments     int   `json:"cachedSegments"`
+	CacheUsedBytes     int64 `json:"cacheUsedBytes"`
+	CacheMaxBytes      int64 `json:"cacheMaxBytes"`
+	DiskCacheUsedBytes int64 `json:"diskCacheUsedBytes"`
+	DiskCacheMaxBytes  int64 `json:"diskCacheMaxBytes"`
 }
 
 type lruEntry struct {
 	key string
 	seg *Segment
+}
+
+type diskEntry struct {
+	key       string
+	channelID string
+	filename  string
+	path      string
+	size      int64
 }
 
 type playlistRecord struct {
@@ -216,23 +234,29 @@ type persistedMeta struct {
 }
 
 type Store struct {
-	mu            sync.RWMutex
-	nodeID        string
-	role          string // origin | edge | hybrid — edge nodes never own channels
-	dataDir       string
-	maxCacheBytes int64
-	liveWindowSec float64
-	cacheUsed     int64
+	mu               sync.RWMutex
+	nodeID           string
+	role             string // origin | edge | hybrid — edge nodes never own channels
+	dataDir          string
+	maxCacheBytes    int64
+	maxDiskBytes     int64
+	maxVODCacheBytes int64
+	liveWindowSec    float64
+	cacheUsed        int64
+	diskUsed         int64
 
-	channels        map[string]*Channel
-	assets          map[string]*Asset
-	schedules       map[string]*Schedule
-	playlists       map[string]*playlistRecord
-	channelTimeline  map[string][]*SegmentInfo // full retained timeline (10m live / full VOD)
+	channels         map[string]*Channel
+	assets           map[string]*Asset
+	schedules        map[string]*Schedule
+	playlists        map[string]*playlistRecord
+	channelTimeline  map[string][]*SegmentInfo // full retained timeline (live DVR / full VOD)
 	lastViewerAccess map[string]int64          // channelID -> last viewer request timestamp (ms)
+	channelEpochGen  map[string]uint64         // incremented on channel reset to reject stale disk writes
 
-	lruList *list.List
-	lruMap  map[string]*list.Element
+	lruList  *list.List
+	lruMap   map[string]*list.Element
+	diskList *list.List
+	diskMap  map[string]*list.Element
 
 	originBytes      atomic.Int64
 	p2pReceivedBytes atomic.Int64
@@ -260,21 +284,30 @@ func NewStore(nodeID, role, dataDir string, maxCacheMB int) (*Store, error) {
 	if maxBytes <= 0 {
 		maxBytes = 256 * 1024 * 1024
 	}
+	defaultDiskMB := DefaultMaxDiskCacheMB
+	if role == "edge" {
+		defaultDiskMB = DefaultEdgeMaxDiskCacheMB
+	}
 
 	s := &Store{
-		nodeID:          nodeID,
-		role:            role,
-		dataDir:         dataDir,
-		maxCacheBytes:   maxBytes,
-		liveWindowSec:   DefaultLiveWindowSec,
-		channels:        make(map[string]*Channel),
-		assets:          make(map[string]*Asset),
-		schedules:       make(map[string]*Schedule),
-		playlists:       make(map[string]*playlistRecord),
+		nodeID:           nodeID,
+		role:             role,
+		dataDir:          dataDir,
+		maxCacheBytes:    maxBytes,
+		maxDiskBytes:     int64(defaultDiskMB) * 1024 * 1024,
+		maxVODCacheBytes: int64(DefaultMaxVODCacheMB) * 1024 * 1024,
+		liveWindowSec:    DefaultLiveWindowSec,
+		channels:         make(map[string]*Channel),
+		assets:           make(map[string]*Asset),
+		schedules:        make(map[string]*Schedule),
+		playlists:        make(map[string]*playlistRecord),
 		channelTimeline:  make(map[string][]*SegmentInfo),
 		lastViewerAccess: make(map[string]int64),
-		lruList:         list.New(),
-		lruMap:          make(map[string]*list.Element),
+		channelEpochGen:  make(map[string]uint64),
+		lruList:          list.New(),
+		lruMap:           make(map[string]*list.Element),
+		diskList:         list.New(),
+		diskMap:          make(map[string]*list.Element),
 	}
 
 	s.loadMeta()
@@ -300,6 +333,8 @@ func NewStore(nodeID, role, dataDir string, maxCacheMB int) (*Store, error) {
 		}
 	}
 
+	s.cleanupOnStartup()
+
 	return s, nil
 }
 
@@ -310,6 +345,30 @@ func (s *Store) SetLiveWindowSec(sec float64) {
 	if sec > 0 {
 		s.liveWindowSec = sec
 	}
+}
+
+// SetMaxDiskCacheBytes sets the maximum on-disk segment cache size in bytes (0 = RAM-only).
+func (s *Store) SetMaxDiskCacheBytes(maxBytes int64) {
+	if maxBytes < 0 {
+		maxBytes = 0
+	}
+	s.mu.Lock()
+	s.maxDiskBytes = maxBytes
+	toRemove := s.evictDiskOverQuotaLocked()
+	s.mu.Unlock()
+	for _, p := range toRemove {
+		_ = os.Remove(p)
+	}
+}
+
+// SetMaxVODCacheBytes sets the maximum on-disk size for inactive VOD slice caches in bytes.
+func (s *Store) SetMaxVODCacheBytes(maxBytes int64) {
+	if maxBytes < 0 {
+		maxBytes = 0
+	}
+	s.mu.Lock()
+	s.maxVODCacheBytes = maxBytes
+	s.mu.Unlock()
 }
 
 func (s *Store) DataDir() string {
@@ -324,8 +383,17 @@ func (s *Store) LiveDir(channelID string) string {
 	return filepath.Join(s.dataDir, "live", sanitizeID(channelID))
 }
 
+func (s *Store) VODCacheKey(assetID, variant string) string {
+	return sanitizeID(assetID) + "-" + sanitizeID(variant)
+}
+
 func (s *Store) VODCacheDir(assetID, variant string) string {
-	return filepath.Join(s.dataDir, "vod-cache", sanitizeID(assetID)+"-"+sanitizeID(variant))
+	return filepath.Join(s.dataDir, "vod-cache", s.VODCacheKey(assetID, variant))
+}
+
+// ClearChannelLiveDir removes the temporary FFmpeg live workdir for a channel.
+func (s *Store) ClearChannelLiveDir(channelID string) {
+	_ = os.RemoveAll(s.LiveDir(channelID))
 }
 
 func (s *Store) ClearAssetCache(assetID string) {
@@ -785,25 +853,49 @@ func (s *Store) PutSegment(seg *Segment) {
 		seg.ContentType = inferSegmentContentType(seg.Filename)
 	}
 
-	// Persist segment bytes to disk outside the memory lock so older segments
-	// remain retrievable for 10-minute live DVR and full-movie VOD playback even
-	// after RAM LRU eviction.
+	size := int64(len(seg.Data))
+	s.mu.RLock()
+	maxDisk := s.maxDiskBytes
+	epochGen := s.channelEpochGen[seg.ChannelID]
+	s.mu.RUnlock()
+
+	// Persist segment bytes to disk outside the memory lock when within disk quota,
+	// so older segments remain retrievable for DVR playback after RAM LRU eviction.
 	segDir := s.SegmentsDir(seg.ChannelID)
-	if err := os.MkdirAll(segDir, 0o755); err == nil {
-		diskPath := filepath.Join(segDir, filepath.Base(seg.Filename))
-		tmpPath := diskPath + ".tmp"
-		if err := os.WriteFile(tmpPath, seg.Data, 0o644); err == nil {
-			_ = os.Rename(tmpPath, diskPath)
+	diskPath := filepath.Join(segDir, filepath.Base(seg.Filename))
+	wroteToDisk := false
+	if maxDisk > 0 && size > 0 && size <= maxDisk {
+		if err := os.MkdirAll(segDir, 0o755); err == nil {
+			tmpPath := diskPath + ".tmp." + randomHex(4)
+			if err := os.WriteFile(tmpPath, seg.Data, 0o644); err == nil {
+				if err := os.Rename(tmpPath, diskPath); err == nil {
+					wroteToDisk = true
+				} else {
+					_ = os.Remove(tmpPath)
+				}
+			} else {
+				_ = os.Remove(tmpPath)
+			}
 		}
 	}
 
 	s.mu.Lock()
+	if wroteToDisk && s.channelEpochGen[seg.ChannelID] != epochGen {
+		// Channel was cleared/restarted while writing to disk; discard stale file.
+		s.mu.Unlock()
+		_ = os.Remove(diskPath)
+		return
+	}
+
 	var filesToRemove []string
+	var pathsToRemove []string
 
 	key := segmentKey(seg.ChannelID, seg.Filename)
-	size := int64(len(seg.Data))
 
 	s.putMemoryLRULocked(key, seg)
+	if wroteToDisk {
+		pathsToRemove = append(pathsToRemove, s.putDiskLRULocked(seg.ChannelID, seg.Filename, diskPath, size)...)
+	}
 
 	// Upsert into ordered channel timeline and compute canonical MediaStartSec.
 	timeline := s.channelTimeline[seg.ChannelID]
@@ -883,7 +975,7 @@ func (s *Store) PutSegment(seg *Segment) {
 	}
 	s.channelTimeline[seg.ChannelID] = timeline
 
-	// Drop evicted files from RAM LRU as well
+	// Drop evicted files from RAM and disk LRU as well
 	for _, fn := range filesToRemove {
 		evKey := segmentKey(seg.ChannelID, fn)
 		if elem, ok := s.lruMap[evKey]; ok {
@@ -892,18 +984,98 @@ func (s *Store) PutSegment(seg *Segment) {
 			delete(s.lruMap, evKey)
 			s.cacheUsed -= int64(len(entry.seg.Data))
 		}
+		if p, ok := s.removeDiskLRULocked(evKey); ok {
+			pathsToRemove = append(pathsToRemove, p)
+		} else {
+			pathsToRemove = append(pathsToRemove, filepath.Join(segDir, filepath.Base(fn)))
+		}
 	}
 	s.mu.Unlock()
 
-	// Remove expired live segments from disk outside lock
-	for _, fn := range filesToRemove {
-		_ = os.Remove(filepath.Join(segDir, filepath.Base(fn)))
+	// Remove expired or quota-evicted segments from disk outside lock
+	for _, p := range pathsToRemove {
+		_ = os.Remove(p)
 	}
 
 	if seg.FetchedViaP2P {
 		s.p2pReceivedBytes.Add(size)
 	} else {
 		s.originBytes.Add(size)
+	}
+}
+
+func (s *Store) putDiskLRULocked(channelID, filename, path string, size int64) []string {
+	key := segmentKey(channelID, filename)
+	if elem, exists := s.diskMap[key]; exists {
+		entry := elem.Value.(*diskEntry)
+		s.diskUsed -= entry.size
+		entry.size = size
+		entry.path = path
+		s.diskList.MoveToFront(elem)
+		s.diskUsed += size
+	} else {
+		elem := s.diskList.PushFront(&diskEntry{
+			key:       key,
+			channelID: channelID,
+			filename:  filename,
+			path:      path,
+			size:      size,
+		})
+		s.diskMap[key] = elem
+		s.diskUsed += size
+	}
+	return s.evictDiskOverQuotaLocked()
+}
+
+func (s *Store) removeDiskLRULocked(key string) (string, bool) {
+	elem, ok := s.diskMap[key]
+	if !ok {
+		return "", false
+	}
+	entry := elem.Value.(*diskEntry)
+	s.diskList.Remove(elem)
+	delete(s.diskMap, key)
+	s.diskUsed -= entry.size
+	if s.diskUsed < 0 {
+		s.diskUsed = 0
+	}
+	return entry.path, true
+}
+
+func (s *Store) evictDiskOverQuotaLocked() []string {
+	var removed []string
+	for s.diskUsed > s.maxDiskBytes && s.diskList.Len() > 0 {
+		back := s.diskList.Back()
+		if back == nil {
+			break
+		}
+		entry := back.Value.(*diskEntry)
+		s.diskList.Remove(back)
+		delete(s.diskMap, entry.key)
+		s.diskUsed -= entry.size
+		if s.diskUsed < 0 {
+			s.diskUsed = 0
+		}
+		removed = append(removed, entry.path)
+
+		// If this node is the live origin and the segment is no longer in RAM either,
+		// drop it from timeline so dvr.m3u8 will not reference a deleted segment.
+		if _, inRAM := s.lruMap[entry.key]; !inRAM {
+			if ch, ok := s.channels[entry.channelID]; ok && ch.OriginNodeID == s.nodeID && ch.SourceType != SourceVODLive {
+				s.removeFromTimelineLocked(entry.channelID, entry.filename)
+			}
+		}
+	}
+	return removed
+}
+
+func (s *Store) removeFromTimelineLocked(channelID, filename string) {
+	tl := s.channelTimeline[channelID]
+	for i, item := range tl {
+		if item.Filename == filename {
+			s.channelTimeline[channelID] = append(tl[:i], tl[i+1:]...)
+			return
+		}
 	}
 }
 
@@ -981,6 +1153,9 @@ func (s *Store) GetSegment(channelID, filename string) (*Segment, bool) {
 
 	s.mu.Lock()
 	s.putMemoryLRULocked(key, seg)
+	if elem, ok := s.diskMap[key]; ok {
+		s.diskList.MoveToFront(elem)
+	}
 	s.mu.Unlock()
 
 	s.cacheHits.Add(1)
@@ -1143,6 +1318,7 @@ func (s *Store) ClearChannelStream(channelID string) {
 // Segment filenames restart at seg_000000.ts for every new broadcast, so keeping the old
 // ones would serve stale video for any filename the new stream has not produced yet.
 func (s *Store) clearChannelSegmentsLocked(channelID string) {
+	s.channelEpochGen[channelID]++
 	prefix := channelID + "/"
 	for key, elem := range s.lruMap {
 		if !strings.HasPrefix(key, prefix) {
@@ -1153,9 +1329,25 @@ func (s *Store) clearChannelSegmentsLocked(channelID string) {
 		delete(s.lruMap, key)
 		s.cacheUsed -= int64(len(entry.seg.Data))
 	}
+	if s.cacheUsed < 0 {
+		s.cacheUsed = 0
+	}
+	for key, elem := range s.diskMap {
+		if !strings.HasPrefix(key, prefix) {
+			continue
+		}
+		entry := elem.Value.(*diskEntry)
+		s.diskList.Remove(elem)
+		delete(s.diskMap, key)
+		s.diskUsed -= entry.size
+	}
+	if s.diskUsed < 0 {
+		s.diskUsed = 0
+	}
 	delete(s.playlists, channelID)
 	delete(s.channelTimeline, channelID)
 	_ = os.RemoveAll(s.SegmentsDir(channelID))
+	_ = os.RemoveAll(s.LiveDir(channelID))
 }
 
 func (s *Store) RecordP2PSent(n int64) {
@@ -1171,19 +1363,322 @@ func (s *Store) Stats() StatsSnapshot {
 	cached := s.lruList.Len()
 	used := s.cacheUsed
 	maxB := s.maxCacheBytes
+	diskUsed := s.diskUsed
+	diskMax := s.maxDiskBytes
 	s.mu.RUnlock()
 
 	return StatsSnapshot{
-		OriginBytes:      s.originBytes.Load(),
-		P2PReceivedBytes: s.p2pReceivedBytes.Load(),
-		P2PSentBytes:     s.p2pSentBytes.Load(),
-		HTTPServedBytes:  s.httpServedBytes.Load(),
-		CacheHits:        s.cacheHits.Load(),
-		CacheMisses:      s.cacheMisses.Load(),
-		CachedSegments:   cached,
-		CacheUsedBytes:   used,
-		CacheMaxBytes:    maxB,
+		OriginBytes:        s.originBytes.Load(),
+		P2PReceivedBytes:   s.p2pReceivedBytes.Load(),
+		P2PSentBytes:       s.p2pSentBytes.Load(),
+		HTTPServedBytes:    s.httpServedBytes.Load(),
+		CacheHits:          s.cacheHits.Load(),
+		CacheMisses:        s.cacheMisses.Load(),
+		CachedSegments:     cached,
+		CacheUsedBytes:     used,
+		CacheMaxBytes:      maxB,
+		DiskCacheUsedBytes: diskUsed,
+		DiskCacheMaxBytes:  diskMax,
 	}
+}
+
+// StartCleanupLoop runs periodic disk garbage collection until ctx is canceled.
+func (s *Store) StartCleanupLoop(ctx context.Context, activeVODKeys func() map[string]bool) {
+	go func() {
+		ticker := time.NewTicker(60 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				var active map[string]bool
+				if activeVODKeys != nil {
+					active = activeVODKeys()
+				}
+				s.CleanupDisk(active)
+			}
+		}
+	}()
+}
+
+// cleanupOnStartup purges orphaned segment/live/temp files and incomplete or unreferenced VOD caches
+// left behind from previous process runs before this node begins serving traffic.
+func (s *Store) cleanupOnStartup() {
+	var removedEntries int
+	var reclaimedBytes int64
+
+	// All live timelines start empty on boot, so anything under segments/ or live/ is stale.
+	for _, sub := range []string{"segments", "live"} {
+		root := filepath.Join(s.dataDir, sub)
+		entries, err := os.ReadDir(root)
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			p := filepath.Join(root, e.Name())
+			sz, _ := pathSizeAndMtime(p)
+			if err := os.RemoveAll(p); err == nil {
+				removedEntries++
+				reclaimedBytes += sz
+			}
+		}
+	}
+
+	// Remove abandoned multipart upload temp files in assets/.
+	if entries, err := os.ReadDir(s.AssetsDir()); err == nil {
+		for _, e := range entries {
+			if e.IsDir() || !isTempArtifact(e.Name()) {
+				continue
+			}
+			p := filepath.Join(s.AssetsDir(), e.Name())
+			sz, _ := pathSizeAndMtime(p)
+			if err := os.Remove(p); err == nil {
+				removedEntries++
+				reclaimedBytes += sz
+			}
+		}
+	}
+
+	// Remove orphaned or incomplete vod-cache directories (missing asset or incomplete vod.m3u8).
+	s.mu.RLock()
+	knownAssets := make(map[string]bool, len(s.assets))
+	for id := range s.assets {
+		knownAssets[sanitizeID(id)] = true
+	}
+	s.mu.RUnlock()
+
+	cacheRoot := filepath.Join(s.dataDir, "vod-cache")
+	if entries, err := os.ReadDir(cacheRoot); err == nil {
+		for _, e := range entries {
+			p := filepath.Join(cacheRoot, e.Name())
+			assetKey := vodCacheAssetKey(e.Name())
+			incomplete := false
+			if e.IsDir() {
+				pl, err := os.ReadFile(filepath.Join(p, "vod.m3u8"))
+				incomplete = err != nil || !strings.Contains(string(pl), "#EXT-X-ENDLIST")
+			}
+			if assetKey == "" || !knownAssets[assetKey] || incomplete {
+				sz, _ := pathSizeAndMtime(p)
+				if err := os.RemoveAll(p); err == nil {
+					removedEntries++
+					reclaimedBytes += sz
+				}
+			}
+		}
+	}
+
+	if removedEntries > 0 {
+		log.Printf("[store] startup cleanup removed %d stale entries (%.2f MB reclaimed)",
+			removedEntries, float64(reclaimedBytes)/(1024*1024))
+	}
+}
+
+// CleanupDisk reclaims expired live segments, idle/orphaned directories, stale temp files,
+// and inactive VOD slice caches exceeding MaxVODCacheBytes.
+func (s *Store) CleanupDisk(activeVODKeys map[string]bool) {
+	now := time.Now()
+	nowMs := now.UnixMilli()
+
+	var pathsToRemove []string
+	s.mu.Lock()
+	staleCutoffMs := int64((s.liveWindowSec + 60.0) * 1000)
+
+	for chID, timeline := range s.channelTimeline {
+		ch, hasCh := s.channels[chID]
+		if !hasCh || !ch.Live {
+			// Clear idle channels whose newest segment has aged past the retention window.
+			if len(timeline) == 0 || nowMs-timeline[len(timeline)-1].CreatedAt > staleCutoffMs {
+				s.clearChannelSegmentsLocked(chID)
+			}
+			continue
+		}
+		if ch.SourceType == SourceVODLive {
+			continue
+		}
+		// Evict aged-out segments from active live channels even if push stalled.
+		segDir := s.SegmentsDir(chID)
+		for len(timeline) > 15 && timeline[0].CreatedAt > 0 && nowMs-timeline[0].CreatedAt > staleCutoffMs {
+			evicted := timeline[0]
+			timeline = timeline[1:]
+			evKey := segmentKey(chID, evicted.Filename)
+			if elem, ok := s.lruMap[evKey]; ok {
+				entry := elem.Value.(*lruEntry)
+				s.lruList.Remove(elem)
+				delete(s.lruMap, evKey)
+				s.cacheUsed -= int64(len(entry.seg.Data))
+			}
+			if p, ok := s.removeDiskLRULocked(evKey); ok {
+				pathsToRemove = append(pathsToRemove, p)
+			} else {
+				pathsToRemove = append(pathsToRemove, filepath.Join(segDir, filepath.Base(evicted.Filename)))
+			}
+		}
+		s.channelTimeline[chID] = timeline
+	}
+
+	knownAssets := make(map[string]bool, len(s.assets))
+	for id := range s.assets {
+		knownAssets[sanitizeID(id)] = true
+	}
+	liveChannels := make(map[string]bool, len(s.channels))
+	for id, ch := range s.channels {
+		if ch.Live {
+			liveChannels[sanitizeID(id)] = true
+		}
+	}
+	trackedSegChannels := make(map[string]bool, len(s.channelTimeline))
+	for id, tl := range s.channelTimeline {
+		if len(tl) > 0 {
+			trackedSegChannels[sanitizeID(id)] = true
+		}
+	}
+	maxVODBytes := s.maxVODCacheBytes
+	s.mu.Unlock()
+
+	for _, p := range pathsToRemove {
+		_ = os.Remove(p)
+	}
+
+	// Sweep orphaned directories & stale .tmp files under segments/.
+	segRoot := filepath.Join(s.dataDir, "segments")
+	if entries, err := os.ReadDir(segRoot); err == nil {
+		for _, e := range entries {
+			p := filepath.Join(segRoot, e.Name())
+			if !liveChannels[e.Name()] && !trackedSegChannels[e.Name()] {
+				if _, mtime := pathSizeAndMtime(p); now.Sub(mtime) > 60*time.Second {
+					_ = os.RemoveAll(p)
+				}
+				continue
+			}
+			if e.IsDir() {
+				if files, err := os.ReadDir(p); err == nil {
+					for _, f := range files {
+						if !f.IsDir() && isTempArtifact(f.Name()) {
+							if info, err := f.Info(); err == nil && now.Sub(info.ModTime()) > 5*time.Minute {
+								_ = os.Remove(filepath.Join(p, f.Name()))
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// Sweep leftover FFmpeg workdirs for non-live channels under live/.
+	liveRoot := filepath.Join(s.dataDir, "live")
+	if entries, err := os.ReadDir(liveRoot); err == nil {
+		for _, e := range entries {
+			if liveChannels[e.Name()] {
+				continue
+			}
+			p := filepath.Join(liveRoot, e.Name())
+			if _, mtime := pathSizeAndMtime(p); now.Sub(mtime) > 60*time.Second {
+				_ = os.RemoveAll(p)
+			}
+		}
+	}
+
+	// Sweep abandoned upload temp files under assets/.
+	if entries, err := os.ReadDir(s.AssetsDir()); err == nil {
+		for _, e := range entries {
+			if e.IsDir() || !isTempArtifact(e.Name()) {
+				continue
+			}
+			if info, err := e.Info(); err == nil && now.Sub(info.ModTime()) > 10*time.Minute {
+				_ = os.Remove(filepath.Join(s.AssetsDir(), e.Name()))
+			}
+		}
+	}
+
+	// Sweep orphaned vod-cache entries and enforce maxVODCacheBytes across inactive caches.
+	type vodCacheItem struct {
+		path  string
+		size  int64
+		mtime time.Time
+	}
+	cacheRoot := filepath.Join(s.dataDir, "vod-cache")
+	if entries, err := os.ReadDir(cacheRoot); err == nil {
+		var totalBytes int64
+		var inactive []vodCacheItem
+		for _, e := range entries {
+			name := e.Name()
+			p := filepath.Join(cacheRoot, name)
+			sz, mtime := pathSizeAndMtime(p)
+			if activeVODKeys[name] {
+				totalBytes += sz
+				continue
+			}
+			assetKey := vodCacheAssetKey(name)
+			if assetKey == "" || !knownAssets[assetKey] {
+				if now.Sub(mtime) > 60*time.Second {
+					_ = os.RemoveAll(p)
+				}
+				continue
+			}
+			totalBytes += sz
+			inactive = append(inactive, vodCacheItem{path: p, size: sz, mtime: mtime})
+		}
+
+		if totalBytes > maxVODBytes && len(inactive) > 0 {
+			sort.Slice(inactive, func(i, j int) bool {
+				return inactive[i].mtime.Before(inactive[j].mtime)
+			})
+			for _, item := range inactive {
+				if totalBytes <= maxVODBytes {
+					break
+				}
+				if now.Sub(item.mtime) <= 60*time.Second {
+					continue
+				}
+				if err := os.RemoveAll(item.path); err == nil {
+					totalBytes -= item.size
+					log.Printf("[store] evicted idle vod-cache %s (%.2f MB)", filepath.Base(item.path), float64(item.size)/(1024*1024))
+				}
+			}
+		}
+	}
+}
+
+func isTempArtifact(name string) bool {
+	return strings.HasSuffix(name, ".tmp") || strings.Contains(name, ".tmp.")
+}
+
+func vodCacheAssetKey(dirName string) string {
+	idx := strings.LastIndex(dirName, "-")
+	if idx <= 0 {
+		return ""
+	}
+	return dirName[:idx]
+}
+
+func pathSizeAndMtime(root string) (int64, time.Time) {
+	info, err := os.Stat(root)
+	if err != nil {
+		return 0, time.Time{}
+	}
+	latest := info.ModTime()
+	if !info.IsDir() {
+		return info.Size(), latest
+	}
+	var total int64
+	_ = filepath.WalkDir(root, func(_ string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		fi, err := d.Info()
+		if err != nil {
+			return nil
+		}
+		if fi.ModTime().After(latest) {
+			latest = fi.ModTime()
+		}
+		if !fi.IsDir() {
+			total += fi.Size()
+		}
+		return nil
+	})
+	return total, latest
 }
 
 func (s *Store) metaPath() string {

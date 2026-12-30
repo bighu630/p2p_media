@@ -23,6 +23,9 @@ type Config struct {
 	DataDir          string
 	FFmpegBin        string
 	MaxCacheMB       int
+	MaxDiskCacheMB   int
+	MaxVODCacheMB    int
+	LiveDVRSec       int
 	PrefetchSegments bool
 	DemandPrefetch   bool
 	RTMPPort         int
@@ -56,6 +59,9 @@ func Load() *Config {
 	flag.StringVar(&cfg.DataDir, "data-dir", envOr("DATA_DIR", "./data"), "Directory for uploaded assets and live workdirs")
 	flag.StringVar(&cfg.FFmpegBin, "ffmpeg", envOr("FFMPEG_BIN", "ffmpeg"), "Path to ffmpeg binary")
 	flag.IntVar(&cfg.MaxCacheMB, "max-cache-mb", envInt("MAX_CACHE_MB", 256), "Max in-memory HLS segment cache size in MB")
+	flag.IntVar(&cfg.MaxDiskCacheMB, "max-disk-cache-mb", envInt("MAX_DISK_CACHE_MB", -1), "Max on-disk HLS segment cache size in MB (-1 = auto: 256 edge / 512 origin, 0 = RAM-only)")
+	flag.IntVar(&cfg.MaxVODCacheMB, "max-vod-cache-mb", envInt("MAX_VOD_CACHE_MB", 1024), "Max on-disk inactive VOD slice cache size in MB (0 = evict idle VOD caches immediately)")
+	flag.IntVar(&cfg.LiveDVRSec, "live-dvr-sec", envInt("LIVE_DVR_SEC", 300), "Live stream DVR retention window in seconds (min 30)")
 	flag.BoolVar(&cfg.PrefetchSegments, "prefetch", envBool("PREFETCH_SEGMENTS", true), "Automatically prefetch announced live segments from P2P peers")
 	flag.BoolVar(&cfg.DemandPrefetch, "demand-prefetch", envBool("DEMAND_PREFETCH", true), "Only prefetch live segments when this node has active viewers (saves idle P2P bandwidth)")
 	flag.IntVar(&cfg.RTMPPort, "rtmp-port", envInt("RTMP_PORT", 1935), "RTMP ingest listen port")
@@ -73,6 +79,20 @@ func Load() *Config {
 
 	if cfg.P2PSecret == "" {
 		cfg.P2PSecret = cfg.AdminToken
+	}
+
+	if cfg.MaxDiskCacheMB < 0 {
+		if cfg.Role == "edge" {
+			cfg.MaxDiskCacheMB = 256
+		} else {
+			cfg.MaxDiskCacheMB = 512
+		}
+	}
+	if cfg.MaxVODCacheMB < 0 {
+		cfg.MaxVODCacheMB = 1024
+	}
+	if cfg.LiveDVRSec < 30 {
+		cfg.LiveDVRSec = 30
 	}
 
 	if *peersCSV != "" {

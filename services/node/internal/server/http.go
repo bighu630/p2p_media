@@ -451,8 +451,9 @@ func (s *Server) handleAdminUploadAsset(w http.ResponseWriter, r *http.Request) 
 		assetID := "asset-" + randomHex(6)
 		storedName := assetID + ext
 		dstPath := filepath.Join(s.store.AssetsDir(), storedName)
+		tmpPath := dstPath + ".tmp." + randomHex(4)
 
-		dst, err := os.Create(dstPath)
+		dst, err := os.Create(tmpPath)
 		if err != nil {
 			_ = part.Close()
 			http.Error(w, "failed creating asset file: "+err.Error(), http.StatusInternalServerError)
@@ -463,8 +464,13 @@ func (s *Server) handleAdminUploadAsset(w http.ResponseWriter, r *http.Request) 
 		closeErr := dst.Close()
 		_ = part.Close()
 		if copyErr != nil || closeErr != nil {
-			_ = os.Remove(dstPath)
+			_ = os.Remove(tmpPath)
 			http.Error(w, "failed writing uploaded file", http.StatusInternalServerError)
+			return
+		}
+		if err := os.Rename(tmpPath, dstPath); err != nil {
+			_ = os.Remove(tmpPath)
+			http.Error(w, "failed finalizing uploaded file", http.StatusInternalServerError)
 			return
 		}
 

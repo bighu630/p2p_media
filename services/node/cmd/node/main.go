@@ -24,6 +24,9 @@ func main() {
 	if err != nil {
 		log.Fatalf("failed to initialize media store: %v", err)
 	}
+	store.SetMaxDiskCacheBytes(int64(cfg.MaxDiskCacheMB) * 1024 * 1024)
+	store.SetMaxVODCacheBytes(int64(cfg.MaxVODCacheMB) * 1024 * 1024)
+	store.SetLiveWindowSec(float64(cfg.LiveDVRSec))
 
 	mesh := p2p.NewMesh(cfg, store)
 	ingMgr := ingest.NewManager(cfg, store, mesh)
@@ -35,6 +38,7 @@ func main() {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
+	store.StartCleanupLoop(ctx, ingMgr.ActiveVODCacheKeys)
 	mesh.Start(ctx)
 	scheduler.Start(ctx)
 	reporter.Start(ctx)
