@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -19,6 +20,10 @@ import (
 
 func main() {
 	cfg := config.Load()
+	if cfg.ShowVersion {
+		fmt.Printf("p2p-node version=%s commit=%s built=%s\n", config.Version, config.Commit, config.BuildTime)
+		return
+	}
 
 	store, err := media.NewStore(cfg.NodeID, cfg.Role, cfg.DataDir, cfg.MaxCacheMB)
 	if err != nil {
@@ -50,8 +55,8 @@ func main() {
 	}
 
 	go func() {
-		log.Printf("[node:%s] role=%s region=%s listening on %s (public=%s p2p=%s ffmpeg=%v)",
-			cfg.NodeID, cfg.Role, cfg.Region, cfg.ListenAddr, cfg.PublicURL, cfg.P2PURL, ingMgr.FFmpegAvailable())
+		log.Printf("[node:%s] version=%s commit=%s role=%s region=%s listening on %s (public=%s p2p=%s ffmpeg=%v)",
+			cfg.NodeID, config.Version, config.Commit, cfg.Role, cfg.Region, cfg.ListenAddr, cfg.PublicURL, cfg.P2PURL, ingMgr.FFmpegAvailable())
 		if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("http server error: %v", err)
 		}

@@ -3,7 +3,12 @@ WORKDIR /src
 COPY go.mod ./
 COPY cmd ./cmd
 COPY internal ./internal
-RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/p2p-node ./cmd/node
+ARG VERSION=dev
+ARG COMMIT=unknown
+ARG BUILD_TIME=unknown
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath \
+    -ldflags="-s -w -X github.com/p2p-media/node/internal/config.Version=${VERSION} -X github.com/p2p-media/node/internal/config.Commit=${COMMIT} -X github.com/p2p-media/node/internal/config.BuildTime=${BUILD_TIME}" \
+    -o /out/p2p-node ./cmd/node
 
 FROM alpine:3.21
 RUN apk add --no-cache ffmpeg ca-certificates tzdata

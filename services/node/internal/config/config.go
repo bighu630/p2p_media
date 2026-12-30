@@ -9,7 +9,15 @@ import (
 	"strings"
 )
 
+// Build metadata injected via -ldflags at compile time.
+var (
+	Version   = "dev"
+	Commit    = "unknown"
+	BuildTime = "unknown"
+)
+
 type Config struct {
+	ShowVersion      bool
 	NodeID           string
 	Role             string // origin | edge | hybrid
 	Region           string
@@ -46,6 +54,7 @@ func Load() *Config {
 	defaultListen := envOr("LISTEN_ADDR", ":8080")
 	defaultPublic := envOr("PUBLIC_URL", "http://localhost"+normalizePort(defaultListen))
 
+	flag.BoolVar(&cfg.ShowVersion, "version", false, "Print build version and exit")
 	flag.StringVar(&cfg.NodeID, "node-id", defaultID, "Unique backend node ID")
 	flag.StringVar(&cfg.Role, "role", envOr("NODE_ROLE", "hybrid"), "Node role: origin, edge, or hybrid")
 	flag.StringVar(&cfg.Region, "region", envOr("REGION", "local"), "Node region label")

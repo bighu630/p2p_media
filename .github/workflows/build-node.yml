@@ -1,0 +1,230 @@
+name: Build Go Node
+
+on:
+  push:
+  pull_request:
+    paths:
+      - 'services/node/**'
+      - '.github/workflows/build-node.yml'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'GitHub Release tag to create/update (empty = artifacts only)'
+        required: false
+        default: 'node-latest'
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-node-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+      release_tag: ${{ steps.check.outputs.release_tag }}
+      prerelease: ${{ steps.check.outputs.prerelease }}
+      version: ${{ steps.check.outputs.version }}
+      short_sha: ${{ steps.check.outputs.short_sha }}
+      build_time: ${{ steps.check.outputs.build_time }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Determine build & release target
+        id: check
+        shell: bash
+        env:
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          EVENT_BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          RUN="false"
+          RELEASE_TAG=""
+          PRERELEASE="true"
+          VERSION="dev-${SHORT_SHA}"
+
+          case "${GITHUB_EVENT_NAME}" in
+            workflow_dispatch)
+              RUN="true"
+              RELEASE_TAG="${INPUT_RELEASE_TAG}"
+              if [[ "${RELEASE_TAG}" == v* ]]; then
+                PRERELEASE="false"
+                VERSION="${RELEASE_TAG}"
+              fi
+              ;;
+            pull_request)
+              RUN="true"
+              RELEASE_TAG=""
+              ;;
+            push)
+              if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+                RUN="true"
+                RELEASE_TAG="${GITHUB_REF_NAME}"
+                PRERELEASE="false"
+                VERSION="${GITHUB_REF_NAME}"
+              elif [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+                RUN="false"
+              else
+                BEFORE="${EVENT_BEFORE}"
+                if [[ -z "${BEFORE}" || "${BEFORE}" =~ ^0+$ ]] || ! git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
+                  RUN="true"
+                elif git diff --name-only "${BEFORE}" "${GITHUB_SHA}" | grep -qE '^(services/node/|\.github/workflows/build-node\.yml)$'; then
+                  RUN="true"
+                fi
+
+                if [[ "${RUN}" == "true" ]]; then
+                  if [[ "${GITHUB_REF}" == "refs/heads/main" ]]; then
+                    RELEASE_TAG="node-latest"
+                    VERSION="main-${SHORT_SHA}"
+                  else
+                    RELEASE_TAG="node-preview"
+                    VERSION="${GITHUB_REF_NAME//\//-}-${SHORT_SHA}"
+                  fi
+                  PRERELEASE="true"
+                fi
+              fi
+              ;;
+          esac
+
+          {
+            echo "run=${RUN}"
+            echo "release_tag=${RELEASE_TAG}"
+            echo "prerelease=${PRERELEASE}"
+            echo "version=${VERSION}"
+            echo "short_sha=${SHORT_SHA}"
+            echo "build_time=${BUILD_TIME}"
+          } >> "${GITHUB_OUTPUT}"
+          echo "run=${RUN} release_tag=${RELEASE_TAG} prerelease=${PRERELEASE} version=${VERSION}"
+
+      - name: Setup Go
+        if: steps.check.outputs.run == 'true'
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: services/node/go.mod
+          cache: false
+
+      - name: Run Go tests
+        if: steps.check.outputs.run == 'true'
+        working-directory: services/node
+        run: go test -race -count=1 ./...
+
+      - name: Cross-compile static p2p-node binaries
+        if: steps.check.outputs.run == 'true'
+        working-directory: services/node
+        env:
+          VERSION: ${{ steps.check.outputs.version }}
+          SHORT_SHA: ${{ steps.check.outputs.short_sha }}
+          BUILD_TIME: ${{ steps.check.outputs.build_time }}
+        run: |
+          set -euo pipefail
+          OUT_DIR="${GITHUB_WORKSPACE}/dist"
+          mkdir -p "${OUT_DIR}"
+
+          PKG="github.com/p2p-media/node/internal/config"
+          LDFLAGS="-s -w -X ${PKG}.Version=${VERSION} -X ${PKG}.Commit=${SHORT_SHA} -X ${PKG}.BuildTime=${BUILD_TIME}"
+
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
+            GOOS="${target%/*}"
+            GOARCH="${target#*/}"
+            BIN="${OUT_DIR}/p2p-node-${GOOS}-${GOARCH}"
+            echo "Building ${BIN}..."
+            CGO_ENABLED=0 GOOS="${GOOS}" GOARCH="${GOARCH}" \
+              go build -trimpath -ldflags="${LDFLAGS}" -o "${BIN}" ./cmd/node
+          done
+
+          "${OUT_DIR}/p2p-node-linux-amd64" -version
+          (cd "${OUT_DIR}" && sha256sum p2p-node-* > SHA256SUMS.txt)
+          cat "${OUT_DIR}/SHA256SUMS.txt"
+
+      - name: Upload workflow artifacts
+        if: steps.check.outputs.run == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: p2p-node-binaries
+          path: dist/*
+          retention-days: 14
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: needs.build.outputs.run == 'true' && needs.build.outputs.release_tag != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download built binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: p2p-node-binaries
+          path: dist
+
+      - name: Publish or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build.outputs.release_tag }}
+          PRERELEASE: ${{ needs.build.outputs.prerelease }}
+          VERSION: ${{ needs.build.outputs.version }}
+          SHORT_SHA: ${{ needs.build.outputs.short_sha }}
+          BUILD_TIME: ${{ needs.build.outputs.build_time }}
+        run: |
+          set -euo pipefail
+          TITLE="p2p-node (${TAG} · ${SHORT_SHA})"
+          BASE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}"
+
+          {
+            echo "## Build Info"
+            echo "- **Version**: \`${VERSION}\`"
+            echo "- **Commit**: \`${GITHUB_SHA}\`"
+            echo "- **Ref**: \`${GITHUB_REF_NAME}\`"
+            echo "- **Built at**: \`${BUILD_TIME}\`"
+            echo ""
+            echo "## Quick Download"
+            echo '```bash'
+            echo "# Linux x86_64"
+            echo "curl -fsSL ${BASE_URL}/p2p-node-linux-amd64 -o p2p-node && chmod +x p2p-node"
+            echo ""
+            echo "# Linux arm64"
+            echo "curl -fsSL ${BASE_URL}/p2p-node-linux-arm64 -o p2p-node && chmod +x p2p-node"
+            echo ""
+            echo "# macOS Apple Silicon"
+            echo "curl -fsSL ${BASE_URL}/p2p-node-darwin-arm64 -o p2p-node && chmod +x p2p-node"
+            echo '```'
+            echo ""
+            echo "## SHA256SUMS"
+            echo '```text'
+            cat dist/SHA256SUMS.txt
+            echo '```'
+          } > release-notes.md
+
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            # Move rolling tag to current commit and clobber binaries in place.
+            gh api --method PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/${TAG}" \
+              -f sha="${GITHUB_SHA}" -F force=true >/dev/null || true
+            if [[ "${PRERELEASE}" == "true" ]]; then
+              gh release edit "${TAG}" --repo "${GITHUB_REPOSITORY}" \
+                --title "${TITLE}" --notes-file release-notes.md --prerelease
+            else
+              gh release edit "${TAG}" --repo "${GITHUB_REPOSITORY}" \
+                --title "${TITLE}" --notes-file release-notes.md --prerelease=false --latest
+            fi
+            gh release upload "${TAG}" dist/* --repo "${GITHUB_REPOSITORY}" --clobber
+          else
+            EXTRA_ARGS=(--prerelease)
+            if [[ "${PRERELEASE}" != "true" ]]; then
+              EXTRA_ARGS=(--latest)
+            fi
+            gh release create "${TAG}" dist/* --repo "${GITHUB_REPOSITORY}" \
+              --target "${GITHUB_SHA}" \
+              --title "${TITLE}" \
+              --notes-file release-notes.md \
+              "${EXTRA_ARGS[@]}"
+          fi

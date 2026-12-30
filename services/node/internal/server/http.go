@@ -91,10 +91,12 @@ func (s *Server) registerRoutes() {
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
-		"status": "ok",
-		"nodeId": s.cfg.NodeID,
-		"role":   s.cfg.Role,
-		"time":   time.Now().UnixMilli(),
+		"status":  "ok",
+		"nodeId":  s.cfg.NodeID,
+		"role":    s.cfg.Role,
+		"version": config.Version,
+		"commit":  config.Commit,
+		"time":    time.Now().UnixMilli(),
 	})
 }
 
@@ -102,6 +104,9 @@ func (s *Server) handleNodeInfo(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"nodeId":          s.cfg.NodeID,
 		"role":            s.cfg.Role,
+		"version":         config.Version,
+		"commit":          config.Commit,
+		"buildTime":       config.BuildTime,
 		"region":          s.cfg.Region,
 		"publicUrl":       s.cfg.PublicURL,
 		"p2pUrl":          s.cfg.P2PURL,
